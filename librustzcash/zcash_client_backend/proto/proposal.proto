@@ -27,6 +27,23 @@ message Proposal {
     // Proposals serialized by older versions, or constructed without an explicit version request,
     // omit this field; they are built at the version implied by the target height.
     optional uint32 proposedVersion = 6;
+    // Explicit transaction size and shielded action limits attached to this proposal.
+    // Proposals serialized by older versions, or constructed without explicit limits,
+    // omit this field.
+    TxLimits txLimits = 7;
+}
+
+// Explicit hard limits bounding a transaction proposal step's serialized byte size
+// and shielded action counts.
+message TxLimits {
+    // Maximum allowed serialized transaction size in bytes (must be positive).
+    uint32 txSizeBytesMax = 1;
+    // Maximum allowed combined shielded actions across all shielded bundles in a step
+    // (must be positive).
+    uint32 totalShieldedActionsCountMax = 2;
+    // Optional per-pool shielded action limit in any single shielded bundle.
+    // When present, must be positive and not exceed totalShieldedActionsCountMax.
+    optional uint32 perPoolShieldedActionsCountMax = 3;
 }
 
 // The number of confirmations required before notes may be spent, per ZIP 315.

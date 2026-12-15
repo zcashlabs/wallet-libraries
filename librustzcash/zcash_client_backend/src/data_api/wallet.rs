@@ -56,7 +56,10 @@ use crate::{
     fees::{
         ChangeStrategy, DustOutputPolicy, StandardFeeRule, standard::SingleOutputChangeStrategy,
     },
-    proposal::{Proposal, ProposalError, Step, StepOutputIndex, validate_payment_recipient},
+    proposal::{
+        Proposal, ProposalError, Step, StepOutputIndex, StepShieldedCounts, TxLimits,
+        validate_payment_recipient,
+    },
     wallet::{Note, OvkPolicy, Recipient},
 };
 use sapling::{
@@ -757,7 +760,7 @@ where
     let (target_height, anchor_height) =
         maybe_intial_heights.ok_or_else(|| InputSelectorError::SyncRequired)?;
 
-    let proposal = input_selector.propose_transaction(
+    let mut proposal = input_selector.propose_transaction(
         params,
         wallet_db,
         target_height,
@@ -769,6 +772,9 @@ where
         spend_policy,
         proposed_version,
     )?;
+    if let Some(limits) = spend_policy.tx_limits() {
+        proposal = proposal.with_tx_limits(Some(limits));
+    }
     proposal.validate_for_proposed_target(params)?;
     if let Some(request) = lock_inputs {
         let lock_expiry_height = target_height + request.for_blocks();
@@ -1035,6 +1041,50 @@ where
     ParamsT: consensus::Parameters + Clone,
     FeeRuleT: FeeRule + Clone,
 {
+    propose_send_max_transfer_with_limits(
+        wallet_db,
+        params,
+        spend_from_account,
+        spend_pools,
+        fee_rule,
+        recipient,
+        memo,
+        mode,
+        confirmations_policy,
+        locked_input_policy,
+        lock_inputs,
+        None,
+    )
+}
+
+/// Like [`propose_send_max_transfer`], additionally enforcing optional [`TxLimits`] on the
+/// resulting proposal before locking inputs and carrying those limits onto the returned
+/// [`Proposal`] for pre-proving and pre-commit verification.
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::type_complexity)]
+pub fn propose_send_max_transfer_with_limits<DbT, ParamsT, FeeRuleT, CommitmentTreeErrT>(
+    wallet_db: &mut DbT,
+    params: &ParamsT,
+    spend_from_account: <DbT as InputSource>::AccountId,
+    spend_pools: &[ShieldedPool],
+    fee_rule: &FeeRuleT,
+    recipient: ZcashAddress,
+    memo: Option<MemoBytes>,
+    mode: MaxSpendMode,
+    confirmations_policy: ConfirmationsPolicy,
+    locked_input_policy: &input_selection::LockedInputPolicy,
+    lock_inputs: Option<LockRequest>,
+    tx_limits: Option<TxLimits>,
+) -> Result<
+    Proposal<FeeRuleT, <DbT as InputSource>::NoteRef>,
+    ProposeSendMaxErrT<DbT, CommitmentTreeErrT, FeeRuleT>,
+>
+where
+    DbT: WalletWrite + InputSource<Error = <DbT as WalletRead>::Error>,
+    <DbT as InputSource>::NoteRef: Copy + Eq + Ord,
+    ParamsT: consensus::Parameters + Clone,
+    FeeRuleT: FeeRule + Clone,
+{
     let (target_height, anchor_height) = wallet_db
         .get_target_and_anchor_heights(confirmations_policy.trusted())
         .map_err(|e| Error::from(InputSelectorError::DataSource(e)))?
@@ -1057,6 +1107,7 @@ where
         recipient,
         memo,
         locked_input_policy,
+        tx_limits,
     )?;
 
     proposal.validate_for_proposed_target(params)?;
@@ -1102,6 +1153,49 @@ where
     InputsT: ShieldingSelector<InputSource = DbT>,
     ChangeT: ChangeStrategy<MetaSource = DbT>,
 {
+    propose_shielding_with_limits(
+        wallet_db,
+        params,
+        input_selector,
+        change_strategy,
+        shielding_threshold,
+        from_addrs,
+        to_account,
+        confirmations_policy,
+        output_filter,
+        lock_inputs,
+        None,
+    )
+}
+
+/// Like [`propose_shielding`], additionally enforcing optional [`TxLimits`] on the resulting
+/// proposal before locking inputs and carrying those limits onto the returned [`Proposal`] for
+/// pre-proving and pre-commit verification.
+#[cfg(feature = "transparent-inputs")]
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::type_complexity)]
+pub fn propose_shielding_with_limits<DbT, ParamsT, InputsT, ChangeT, CommitmentTreeErrT>(
+    wallet_db: &mut DbT,
+    params: &ParamsT,
+    input_selector: &InputsT,
+    change_strategy: &ChangeT,
+    shielding_threshold: Zatoshis,
+    from_addrs: &[TransparentAddress],
+    to_account: <DbT as InputSource>::AccountId,
+    confirmations_policy: ConfirmationsPolicy,
+    output_filter: CoinbaseFilter,
+    lock_inputs: Option<LockRequest>,
+    tx_limits: Option<TxLimits>,
+) -> Result<
+    Proposal<ChangeT::FeeRule, Infallible>,
+    ProposeShieldingErrT<DbT, CommitmentTreeErrT, InputsT, ChangeT>,
+>
+where
+    ParamsT: consensus::Parameters,
+    DbT: WalletWrite + InputSource<Error = <DbT as WalletRead>::Error>,
+    InputsT: ShieldingSelector<InputSource = DbT>,
+    ChangeT: ChangeStrategy<MetaSource = DbT>,
+{
     let (target_height, anchor_height) = wallet_db
         .get_target_and_anchor_heights(confirmations_policy.trusted)
         .map_err(|e| Error::from(InputSelectorError::DataSource(e)))?
@@ -1120,7 +1214,8 @@ where
             confirmations_policy,
             output_filter,
         )
-        .map_err(Error::from)?;
+        .map_err(Error::from)?
+        .with_tx_limits(tx_limits);
 
     proposal.validate_for_proposed_target(params)?;
     if let Some(request) = lock_inputs {
@@ -1455,6 +1550,25 @@ where
     // TODO: This should be provided by a `Clock`
     let created = time::OffsetDateTime::now_utc();
 
+    // Paired pre-commit check: validate every built transaction's actual shielded action counts
+    // and exact serialized byte length against both the deterministic pre-proving upper bound
+    // and the configured `TxLimits` BEFORE persisting anything to the wallet database.
+    if let Some(limits) = proposal.tx_limits() {
+        let target_height = proposal.min_target_height();
+        let all_steps: Vec<&Step<N>> = proposal.steps().iter().collect();
+        for (step_idx, (step, step_result)) in step_results.iter().enumerate() {
+            let tx = step_result.build_result.transaction();
+            let estimated_bytes = step.estimate_tx_size_bytes_upper_bound_with_context(
+                params,
+                target_height,
+                &all_steps[..step_idx],
+                #[cfg(feature = "orchard")]
+                BundlePadding::DEFAULT,
+            )?;
+            validate_built_transaction_limits_against_estimate(tx, estimated_bytes, &limits)?;
+        }
+    }
+
     // Store the transactions only after creating all of them. This avoids undesired
     // retransmissions in case a transaction is stored and the creation of a subsequent
     // transaction fails.
@@ -1481,6 +1595,113 @@ where
         .map_err(Error::DataSource)?;
 
     Ok(NonEmpty::from_vec(txids).expect("proposal.steps is NonEmpty"))
+}
+
+fn actual_transaction_shielded_counts(tx: &Transaction) -> Result<StepShieldedCounts, ProposalError> {
+    let (sapling_spends, sapling_outputs) = tx.sapling_bundle().map_or((0usize, 0usize), |b| {
+        (b.shielded_spends().len(), b.shielded_outputs().len())
+    });
+    #[cfg(feature = "orchard")]
+    let orchard_actions = tx.orchard_bundle().map_or(0usize, |b| b.actions().len());
+    #[cfg(not(feature = "orchard"))]
+    let orchard_actions = 0usize;
+    #[cfg(feature = "orchard")]
+    let ironwood_actions = tx.ironwood_bundle().map_or(0usize, |b| b.actions().len());
+    #[cfg(not(feature = "orchard"))]
+    let ironwood_actions = 0usize;
+
+    Ok(StepShieldedCounts {
+        sapling_spends: u32::try_from(sapling_spends).map_err(|_| ProposalError::Overflow)?,
+        sapling_outputs: u32::try_from(sapling_outputs).map_err(|_| ProposalError::Overflow)?,
+        orchard_actions: u32::try_from(orchard_actions).map_err(|_| ProposalError::Overflow)?,
+        ironwood_actions: u32::try_from(ironwood_actions).map_err(|_| ProposalError::Overflow)?,
+    })
+}
+
+/// Validates an extracted or built transaction's actual serialized byte length and actual shielded
+/// bundle action counts (Sapling spends + outputs, Orchard actions, Ironwood actions) against
+/// `limits`.
+///
+/// Returns the exact serialized byte length on success, or a typed [`ProposalError`] on violation
+/// without panicking.
+pub fn validate_extracted_transaction_limits(
+    tx: &Transaction,
+    limits: &TxLimits,
+) -> Result<u32, ProposalError> {
+    let mut raw_tx = Vec::new();
+    tx.write(&mut raw_tx).map_err(|_| ProposalError::Overflow)?;
+    let raw_len = u32::try_from(raw_tx.len()).map_err(|_| ProposalError::Overflow)?;
+
+    let actual_counts = actual_transaction_shielded_counts(tx)?;
+    let total_actions = actual_counts.total_actions()?;
+    let max_pool_actions = actual_counts.max_pool_actions()?;
+
+    let (actions_required, actions_max, actions_exceeded) =
+        if total_actions > limits.total_shielded_actions_count_max() {
+            (total_actions, limits.total_shielded_actions_count_max(), true)
+        } else if let Some(per_pool_max) = limits.per_pool_shielded_actions_count_max()
+            && max_pool_actions > per_pool_max
+        {
+            (max_pool_actions, per_pool_max, true)
+        } else {
+            (
+                total_actions,
+                limits.total_shielded_actions_count_max(),
+                false,
+            )
+        };
+
+    if actions_exceeded || raw_len > limits.tx_size_bytes_max() {
+        return Err(ProposalError::TxLimitExceeded {
+            actions_required,
+            actions_max,
+            bytes_estimated: raw_len,
+            bytes_max: limits.tx_size_bytes_max(),
+        });
+    }
+
+    Ok(raw_len)
+}
+
+/// Validates a built transaction against `limits` (actual serialized bytes and actual shielded
+/// bundle counts) and verifies that its serialized length does not exceed `estimated_bytes`.
+///
+/// Never panics: if `raw_len > limits.tx_size_bytes_max()` or actual bundle actions exceed
+/// `limits`, returns [`ProposalError::TxLimitExceeded`]; if the transaction is within `limits`
+/// but exceeded `estimated_bytes`, returns [`ProposalError::TxSizeEstimateExceeded`].
+pub fn validate_built_transaction_limits_against_estimate(
+    tx: &Transaction,
+    estimated_bytes: u32,
+    limits: &TxLimits,
+) -> Result<u32, ProposalError> {
+    let raw_len = validate_extracted_transaction_limits(tx, limits)?;
+    if raw_len > estimated_bytes {
+        return Err(ProposalError::TxSizeEstimateExceeded {
+            actual_bytes: raw_len,
+            estimated_bytes,
+        });
+    }
+    Ok(raw_len)
+}
+
+/// Validates a built transaction's actual serialized byte length and actual shielded action counts
+/// against both its proposal step's deterministic upper-bound estimate and the configured
+/// [`TxLimits`].
+///
+/// Never panics on oversized transactions or estimator undercounts; returns a typed
+/// [`ProposalError`] before any database persistence occurs.
+pub fn validate_built_transaction_limits<ParamsT, N>(
+    params: &ParamsT,
+    target_height: TargetHeight,
+    step: &Step<N>,
+    tx: &Transaction,
+    limits: &TxLimits,
+) -> Result<u32, ProposalError>
+where
+    ParamsT: consensus::Parameters,
+{
+    let estimated_bytes = step.estimate_tx_size_bytes_upper_bound(params, target_height)?;
+    validate_built_transaction_limits_against_estimate(tx, estimated_bytes, limits)
 }
 
 /// A recipient of a shielded output under construction, awaiting the decrypted [`Note`]
@@ -2956,7 +3177,12 @@ where
         .map_err(Error::DataSource)?
         .ok_or(Error::ScanRequired)?
         + 1;
-    proposal.validate_for_current_target(params, current_target)?;
+    proposal.validate_for_current_target_with_orchard_padding(
+        params,
+        current_target,
+        #[cfg(feature = "orchard")]
+        orchard_pool_padding,
+    )?;
     check_proposal_expiry(params, proposal, expiry_height, current_target)?;
     let proposed_version = proposal.proposed_version();
 
@@ -3562,6 +3788,36 @@ where
     DbT: WalletWrite + WalletCommitmentTrees,
     <DbT as WalletRead>::AccountId: serde::de::DeserializeOwned,
 {
+    extract_and_store_transaction_from_pczt_with_limits(
+        wallet_db,
+        params,
+        pczt,
+        sapling_vk,
+        #[cfg(feature = "orchard")]
+        orchard_vk,
+        None,
+    )
+}
+
+/// Like [`extract_and_store_transaction_from_pczt`], additionally enforcing optional [`TxLimits`]
+/// on the extracted transaction's actual serialized byte length and actual shielded action counts
+/// BEFORE persisting it to the wallet database.
+#[cfg(feature = "pczt")]
+pub fn extract_and_store_transaction_from_pczt_with_limits<DbT, N>(
+    wallet_db: &mut DbT,
+    params: &impl consensus::Parameters,
+    pczt: pczt::Pczt,
+    sapling_vk: Option<(
+        &sapling::circuit::SpendVerifyingKey,
+        &sapling::circuit::OutputVerifyingKey,
+    )>,
+    #[cfg(feature = "orchard")] orchard_vk: Option<&orchard::circuit::VerifyingKey>,
+    tx_limits: Option<TxLimits>,
+) -> Result<TxId, ExtractErrT<DbT, N>>
+where
+    DbT: WalletWrite + WalletCommitmentTrees,
+    <DbT as WalletRead>::AccountId: serde::de::DeserializeOwned,
+{
     let target = wallet_db
         .chain_height()
         .map_err(Error::DataSource)?
@@ -3574,6 +3830,7 @@ where
         sapling_vk,
         #[cfg(feature = "orchard")]
         orchard_vk,
+        tx_limits,
     )
 }
 
@@ -3619,6 +3876,7 @@ fn finalize_and_store_outgoing_pczt<DbT, N>(
         &sapling::circuit::OutputVerifyingKey,
     )>,
     #[cfg(feature = "orchard")] orchard_vk: Option<&orchard::circuit::VerifyingKey>,
+    tx_limits: Option<TxLimits>,
 ) -> Result<TxId, ExtractErrT<DbT, N>>
 where
     DbT: WalletWrite + WalletCommitmentTrees,
@@ -3817,6 +4075,9 @@ where
         tx_extractor = tx_extractor.with_orchard(orchard_vk);
     }
     let transaction = tx_extractor.extract()?;
+    if let Some(limits) = tx_limits {
+        validate_extracted_transaction_limits(&transaction, &limits)?;
+    }
     let txid = transaction.txid();
 
     #[cfg(feature = "orchard")]

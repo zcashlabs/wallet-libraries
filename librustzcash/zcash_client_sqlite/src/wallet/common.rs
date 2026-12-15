@@ -30,7 +30,7 @@ use crate::{
     AccountUuid, ReceivedNoteId, SAPLING_TABLES_PREFIX,
     error::SqliteClientError,
     wallet::{
-        get_anchor_height,
+        KeyScope, get_anchor_height,
         locking::{
             locked_tier_expr, output_eligible_condition, overridable_owners_rarray,
             push_lock_params,
@@ -550,6 +550,146 @@ where
             .map(|candidate| candidate.note)
             .collect(),
     ))
+}
+
+/// Counts spendable notes in `protocol` using the exact same eligibility criteria as
+/// [`select_spendable_notes_matching_value`] (anchor height, confirmations/trust policy,
+/// witness availability, lock filter, exclusions, and economic value above
+/// [`zip317::MARGINAL_FEE`]) without decoding UFVKs or reconstructing note payloads.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn count_spendable_notes<P: consensus::Parameters>(
+    conn: &Connection,
+    params: &P,
+    account: AccountUuid,
+    protocol: ShieldedPool,
+    target_height: TargetHeight,
+    confirmations_policy: ConfirmationsPolicy,
+    exclude: &[ReceivedNoteId],
+    lock_filter: LockFilter<'_>,
+) -> Result<u32, SqliteClientError> {
+    let TableConstants { table_prefix, .. } = table_constants::<SqliteClientError>(protocol)?;
+
+    let Some(anchor_height) =
+        get_anchor_height(conn, target_height, confirmations_policy.trusted())?
+    else {
+        return Ok(0);
+    };
+
+    let tip_unscanned = unscanned_tip_exists(conn, anchor_height, table_prefix)?;
+    let eligible_condition = output_eligible_condition(lock_filter, "rn");
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT
+             rn.recipient_key_scope,
+             t.block AS mined_height,
+             rn.witness_stabilized,
+             IFNULL(t.trust_status, 0) AS trust_status,
+             MAX(tt.mined_height) AS max_shielding_input_height,
+             MIN(IFNULL(tt.trust_status, 0)) AS min_shielding_input_trust
+         FROM {table_prefix}_received_notes rn
+         INNER JOIN accounts ON accounts.id = rn.account_id
+         INNER JOIN transactions t ON t.id_tx = rn.transaction_id
+         LEFT OUTER JOIN v_{table_prefix}_shards_scan_state scan_state
+            ON rn.commitment_tree_position >= scan_state.start_position
+            AND rn.commitment_tree_position < scan_state.end_position_exclusive
+         LEFT OUTER JOIN transparent_received_output_spends ros
+            ON ros.transaction_id = t.id_tx
+         LEFT OUTER JOIN transparent_received_outputs tro
+            ON tro.id = ros.transparent_received_output_id
+            AND tro.account_id = accounts.id
+         LEFT OUTER JOIN transactions tt
+            ON tt.id_tx = tro.transaction_id
+         WHERE accounts.uuid = :account_uuid
+         AND rn.value > :min_value
+         AND accounts.ufvk IS NOT NULL
+         AND rn.recipient_key_scope IS NOT NULL
+         AND rn.nf IS NOT NULL
+         AND t.block <= :anchor_height
+         AND (
+             rn.witness_stabilized = 1
+             OR (
+                 :tip_unscanned = 0
+                 AND scan_state.max_priority <= :scanned_priority
+             )
+         )
+         AND rn.id NOT IN rarray(:exclude)
+         AND rn.id NOT IN ({})
+         AND ({eligible_condition})
+         GROUP BY rn.id",
+        spent_notes_clause(
+            zcash_protocol::consensus::Parameters::activation_height(
+                params,
+                zcash_protocol::consensus::NetworkUpgrade::Nu7,
+            ),
+            table_prefix,
+        ),
+    ))?;
+
+    let excluded: Vec<Value> = exclude
+        .iter()
+        .filter_map(|ReceivedNoteId(p, n)| {
+            if *p == protocol {
+                Some(Value::from(*n))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let excluded_ptr = Rc::new(excluded);
+
+    let account_uuid = account.0;
+    let anchor_height_arg = u32::from(anchor_height);
+    let target_height_arg = u32::from(target_height);
+    let scanned_priority = priority_code(&ScanPriority::Scanned);
+    let tip_unscanned_arg = i64::from(tip_unscanned);
+    let min_value = u64::from(zip317::MARGINAL_FEE);
+    let overridable_owners = overridable_owners_rarray(lock_filter);
+    let mut sql_params: Vec<(&str, &dyn ToSql)> = vec![
+        (":account_uuid", &account_uuid),
+        (":anchor_height", &anchor_height_arg),
+        (":target_height", &target_height_arg),
+        (":exclude", &excluded_ptr),
+        (":scanned_priority", &scanned_priority),
+        (":tip_unscanned", &tip_unscanned_arg),
+        (":min_value", &min_value),
+    ];
+    push_lock_params(&mut sql_params, lock_filter, &overridable_owners);
+
+    let rows = stmt.query_and_then(&sql_params[..], |row| {
+        let scope_code: i64 = row.get("recipient_key_scope")?;
+        let spending_key_scope = zip32::Scope::try_from(KeyScope::decode(scope_code)?)
+            .map_err(|_| {
+                SqliteClientError::CorruptedData(format!("Invalid key scope code {scope_code}"))
+            })?;
+        let mined_height = row
+            .get::<_, Option<u32>>("mined_height")?
+            .map(BlockHeight::from);
+        let witness_stabilized = row.get::<_, bool>("witness_stabilized")?;
+        let tx_trusted = row.get::<_, bool>("trust_status")?;
+        let max_shielding_input_height = row
+            .get::<_, Option<u32>>("max_shielding_input_height")?
+            .map(BlockHeight::from);
+        let tx_shielding_inputs_trusted = row.get::<_, bool>("min_shielding_input_trust")?;
+
+        let has_confirmations = witness_stabilized
+            || confirmations_policy.confirmations_until_spendable(
+                target_height,
+                PoolType::Shielded(protocol),
+                Some(spending_key_scope),
+                mined_height,
+                tx_trusted,
+                max_shielding_input_height,
+                tx_shielding_inputs_trusted,
+            ) == 0;
+        Ok::<_, SqliteClientError>(has_confirmations)
+    })?;
+
+    let mut count: u32 = 0;
+    for eligible in rows {
+        if eligible? {
+            count = count.saturating_add(1);
+        }
+    }
+    Ok(count)
 }
 
 /// Selects all the unspent notes with value greater than [`zip317::MARGINAL_FEE`] and for the
@@ -1949,5 +2089,230 @@ mod nu7_expiry_tests {
             );
         }
         assert_eq!(expiry_delta_sql(None, "9999999"), "40");
+    }
+
+    type SaplingTestDsl = zcash_client_backend::data_api::testing::pool::dsl::TestDsl<
+        zcash_client_backend::data_api::testing::pool::dsl::TestScenario<
+            zcash_client_backend::data_api::testing::sapling::SaplingPoolTester,
+            crate::testing::BlockCache,
+            crate::testing::db::TestDbFactory,
+        >,
+    >;
+    type StandardProposal = zcash_client_backend::proposal::Proposal<
+        zcash_client_backend::fees::StandardFeeRule,
+        crate::ReceivedNoteId,
+    >;
+
+    fn sapling_test_proposal() -> (SaplingTestDsl, StandardProposal) {
+        use crate::testing::{BlockCache, db::TestDbFactory};
+        use zcash_client_backend::data_api::testing::{
+            TestBuilder, pool::{ShieldedPoolTester, dsl::TestDsl}, sapling::SaplingPoolTester,
+        };
+        let builder: TestDsl<TestBuilder<_, _>> = TestBuilder::new()
+            .with_network(zcash_protocol::local_consensus::LocalNetwork {
+                canopy: Some(BlockHeight::from_u32(1)),
+                ..TestBuilder::DEFAULT_NETWORK
+            })
+            .with_data_store_factory(TestDbFactory::default())
+            .with_block_cache(BlockCache::new())
+            .with_account_from_sapling_activation(zcash_primitives::block::BlockHash([0; 32]))
+            .into();
+        let mut st = builder.build::<SaplingPoolTester>();
+        st.add_a_single_note_checking_balance(Zatoshis::const_from_u64(60_000));
+        st.add_empty_blocks(1);
+        let to = SaplingPoolTester::sk_default_address(&SaplingPoolTester::sk(&[7; 32]));
+        let proposal = st.propose_transfer_to(&to, Zatoshis::const_from_u64(10_000));
+        (st, proposal)
+    }
+
+    fn sent_note_count(conn: &rusqlite::Connection) -> i64 {
+        conn.query_row("SELECT COUNT(*) FROM sent_notes", [], |row| row.get(0)).unwrap()
+    }
+
+    #[test]
+    fn built_tx_size_within_upper_bound_and_pre_commit_rejects_oversized_before_sqlite_write() {
+        use std::convert::Infallible;
+        use zcash_client_backend::{
+            data_api::{
+                WalletRead, error::Error,
+                wallet::{
+                    SpendingKeys, create_proposed_transactions, validate_built_transaction_limits,
+                    validate_built_transaction_limits_against_estimate,
+                },
+            },
+            proposal::{ProposalError, TxLimits},
+            wallet::OvkPolicy,
+        };
+
+        let (mut st, proposal) = sapling_test_proposal();
+        let params = *st.network();
+        let keys = SpendingKeys::from_unified_spending_key(st.get_account().usk().clone());
+
+        // 1. Oversized proposal fails before writing any rows to SQLite.
+        let rejected = create_proposed_transactions::<_, _, Infallible, _, Infallible, _>(
+            st.wallet_mut(), &params, &::sapling::prover::mock::MockSpendProver,
+            &::sapling::prover::mock::MockOutputProver, &keys, OvkPolicy::Sender,
+            &proposal.clone().with_tx_limits(Some(TxLimits::new(500, 32, None))), None,
+        );
+        assert!(matches!(rejected, Err(Error::Proposal(ProposalError::TxLimitExceeded { bytes_max: 500, .. }))));
+        assert_eq!(sent_note_count(st.wallet().conn()), 0);
+
+        // 2. Valid mobile limits succeed and serialized size <= upper bound estimate.
+        let ok_proposal = proposal.with_tx_limits(Some(TxLimits::mobile()));
+        let txid = *create_proposed_transactions::<_, _, Infallible, _, Infallible, _>(
+            st.wallet_mut(), &params, &::sapling::prover::mock::MockSpendProver,
+            &::sapling::prover::mock::MockOutputProver, &keys, OvkPolicy::Sender,
+            &ok_proposal, None,
+        )
+        .unwrap()
+        .first();
+        let tx = st.wallet().get_transaction(txid).unwrap().unwrap();
+        let step = ok_proposal.steps().first();
+        let est = step.estimate_tx_size_bytes_upper_bound(&params, ok_proposal.min_target_height()).unwrap();
+        let raw_len = validate_built_transaction_limits(&params, ok_proposal.min_target_height(), step, &tx, &TxLimits::mobile()).unwrap();
+        assert!(raw_len <= est);
+
+        // 3. Undercount returns typed `TxSizeEstimateExceeded`; byte-cap breach takes precedence.
+        assert!(matches!(
+            validate_built_transaction_limits_against_estimate(&tx, raw_len - 1, &TxLimits::mobile()),
+            Err(ProposalError::TxSizeEstimateExceeded { actual_bytes, estimated_bytes })
+                if actual_bytes == raw_len && estimated_bytes == raw_len - 1
+        ));
+        assert!(matches!(
+            validate_built_transaction_limits_against_estimate(&tx, raw_len - 1, &TxLimits::new(raw_len - 1, 32, None)),
+            Err(ProposalError::TxLimitExceeded { bytes_estimated, bytes_max, .. })
+                if bytes_estimated == raw_len && bytes_max == raw_len - 1
+        ));
+
+        // 4. Built action counts (1 Sapling spend + 2 outputs = 3) enforced for total & per-pool caps.
+        for limits in [TxLimits::new(240_000, 2, None), TxLimits::new(240_000, 32, Some(2))] {
+            assert!(matches!(
+                validate_built_transaction_limits(&params, ok_proposal.min_target_height(), step, &tx, &limits),
+                Err(ProposalError::TxLimitExceeded { actions_required: 3, actions_max: 2, .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn proposal_protobuf_roundtrip_preserves_tx_limits_and_rejects_invalid_limits() {
+        use zcash_client_backend::{
+            proposal::TxLimits,
+            proto::{ProposalDecodingError, proposal as proto_proposal},
+        };
+
+        let (st, base_proposal) = sapling_test_proposal();
+        let params = *st.network();
+        for expected in [
+            None,
+            Some(TxLimits::mobile()),
+            Some(TxLimits::desktop()),
+            Some(TxLimits::ledger()),
+            Some(TxLimits::new(123_456, 40, Some(20))),
+        ] {
+            let encoded = proto_proposal::Proposal::from_standard_proposal(&base_proposal.clone().with_tx_limits(expected));
+            assert_eq!(encoded.try_into_standard_proposal(&params, st.wallet()).unwrap().tx_limits(), expected);
+        }
+
+        let mut encoded = proto_proposal::Proposal::from_standard_proposal(&base_proposal);
+        for (bytes, total, per_pool) in [(0, 32, None), (240_000, 0, None), (240_000, 32, Some(0)), (240_000, 32, Some(33))] {
+            encoded.tx_limits = Some(proto_proposal::TxLimits {
+                tx_size_bytes_max: bytes,
+                total_shielded_actions_count_max: total,
+                per_pool_shielded_actions_count_max: per_pool,
+            });
+            assert!(matches!(encoded.try_into_standard_proposal(&params, st.wallet()), Err(ProposalDecodingError::TxLimitsInvalid)));
+        }
+    }
+
+    #[test]
+    #[cfg(all(feature = "pczt-tests", feature = "orchard"))]
+    fn pczt_creation_enforces_effective_orchard_padding_and_extraction_enforces_tx_limits() {
+        use crate::testing::{BlockCache, db::TestDbFactory};
+        use std::convert::Infallible;
+        use zcash_client_backend::{
+            data_api::{
+                Account, WalletRead, error::Error,
+                testing::{AddressType, TestBuilder, orchard::OrchardPoolTester, pool::ShieldedPoolTester},
+                wallet::{create_pczt_from_proposal, extract_and_store_transaction_from_pczt_with_limits},
+            },
+            proposal::{ProposalError, TxLimits},
+            wallet::OvkPolicy,
+        };
+        use zcash_primitives::transaction::{
+            builder::{BundlePadding, cached_orchard_proving_key},
+            components::orchard::bundle_version_for_branch,
+        };
+        use zcash_protocol::consensus::BranchId;
+
+        let mut st = TestBuilder::new()
+            .with_network(TestBuilder::DEFAULT_NETWORK)
+            .with_data_store_factory(TestDbFactory::default())
+            .with_block_cache(BlockCache::new())
+            .with_account_from_sapling_activation(zcash_primitives::block::BlockHash([0; 32]))
+            .build();
+        let account = st.test_account().cloned().unwrap();
+        let orchard_fvk = OrchardPoolTester::test_account_fvk(&st);
+        let (h, _, _) = st.generate_next_block(&orchard_fvk, AddressType::DefaultExternal, Zatoshis::const_from_u64(100_000));
+        st.scan_cached_blocks(h, 1);
+        for _ in 0..5 {
+            let (h, _) = st.generate_empty_block();
+            st.scan_cached_blocks(h, 1);
+        }
+
+        let to = OrchardPoolTester::sk_default_address(&OrchardPoolTester::sk(&[9; 32]));
+        let base_proposal = st
+            .propose_standard_transfer::<Infallible>(
+                account.id(), zcash_client_backend::fees::StandardFeeRule::Zip317, ConfirmationsPolicy::MIN,
+                &to, Zatoshis::const_from_u64(20_000), None, None, ShieldedPool::Orchard,
+            )
+            .unwrap()
+            .with_tx_limits(Some(TxLimits::mobile()));
+        let params = *st.network();
+
+        // 1. Custom Orchard padding (31 Orchard + 2 Ironwood = 33 > 32) rejected at PCZT creation.
+        let pczt_err = create_pczt_from_proposal::<_, _, Infallible, _, Infallible, _>(
+            st.wallet_mut(), &params, account.id(), OvkPolicy::Sender, &base_proposal, None,
+            BundlePadding { bundle_required: true, pad_to_minimum: Some(31) },
+        );
+        assert!(matches!(pczt_err, Err(Error::Proposal(ProposalError::TxLimitExceeded { actions_required: 33, actions_max: 32, .. }))));
+
+        // 2. Build, sign, and prove valid PCZT (2 Orchard + 2 Ironwood = 4 actions).
+        let pczt = create_pczt_from_proposal::<_, _, Infallible, _, Infallible, _>(
+            st.wallet_mut(), &params, account.id(), OvkPolicy::Sender, &base_proposal, None,
+            BundlePadding::DEFAULT,
+        )
+        .unwrap();
+        let ask = orchard::keys::SpendAuthorizingKey::from(account.usk().orchard());
+        let mut signer = pczt::roles::signer::Signer::new(pczt).unwrap();
+        for index in 0.. {
+            match signer.sign_orchard(index, &ask) {
+                Ok(()) | Err(pczt::roles::signer::Error::OrchardSign(orchard::pczt::SignerError::WrongSpendAuthorizingKey)) => {}
+                Err(pczt::roles::signer::Error::InvalidIndex) => break,
+                Err(e) => panic!("{e:?}"),
+            }
+        }
+        let signed = signer.finish();
+        let branch = BranchId::try_from(*signed.global().consensus_branch_id()).unwrap();
+        let pk_for = |pool| cached_orchard_proving_key(bundle_version_for_branch(branch, pool).unwrap().circuit_version()).unwrap();
+        let proven = pczt::roles::prover::Prover::new(signed)
+            .create_orchard_proof(pk_for(orchard::ValuePool::Orchard)).unwrap()
+            .create_ironwood_proof(pk_for(orchard::ValuePool::Ironwood)).unwrap()
+            .finish();
+
+        // 3. Extraction enforces byte, total-action, and per-pool caps before SQLite storage.
+        for limits in [TxLimits::new(500, 32, None), TxLimits::new(240_000, 3, None), TxLimits::new(240_000, 32, Some(1))] {
+            let res = extract_and_store_transaction_from_pczt_with_limits::<_, crate::ReceivedNoteId>(
+                st.wallet_mut(), &params, proven.clone(), None, None, Some(limits),
+            );
+            assert!(matches!(res, Err(Error::Proposal(ProposalError::TxLimitExceeded { .. }))));
+        }
+        assert_eq!(sent_note_count(st.wallet().conn()), 0);
+
+        // 4. Mobile limits succeed and persist the transaction.
+        let txid = extract_and_store_transaction_from_pczt_with_limits::<_, crate::ReceivedNoteId>(
+            st.wallet_mut(), &params, proven, None, None, Some(TxLimits::mobile()),
+        )
+        .unwrap();
+        assert!(st.wallet().get_transaction(txid).unwrap().is_some());
     }
 }

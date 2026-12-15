@@ -39,7 +39,7 @@ use crate::{
     },
     fees::{ChangeValue, DummyOutputCounts, StandardFeeRule, TransactionBalance},
     proposal::{
-        Proposal, ProposalError, ShieldedInputs, Step, StepOutput, StepOutputIndex,
+        Proposal, ProposalError, ShieldedInputs, Step, StepOutput, StepOutputIndex, TxLimits,
         produces_shielded_bundle,
     },
 };
@@ -537,6 +537,9 @@ pub enum ProposalDecodingError<DbError> {
     /// The proposal specified an explicit transaction version header that the wallet does not
     /// recognize.
     ProposedVersionInvalid(u32),
+    /// The encoded transaction limits violated invariants (zero byte/action limit or per-pool
+    /// action limit exceeding the total shielded action limit).
+    TxLimitsInvalid,
 }
 
 impl<E> From<Zip321Error> for ProposalDecodingError<E> {
@@ -611,6 +614,9 @@ impl<E: Display> Display for ProposalDecodingError<E> {
                 f,
                 "The proposal specified an unrecognized transaction version header {header:#x}."
             ),
+            ProposalDecodingError::TxLimitsInvalid => {
+                write!(f, "The encoded transaction limits were not valid.")
+            }
         }
     }
 }
@@ -815,11 +821,21 @@ impl proposal::Proposal {
                 allow_zero_conf_shielding: true,
             }),
             proposed_version: value.proposed_version().map(|v| v.header()),
+            tx_limits: value.tx_limits().map(|limits| proposal::TxLimits {
+                tx_size_bytes_max: limits.tx_size_bytes_max(),
+                total_shielded_actions_count_max: limits.total_shielded_actions_count_max(),
+                per_pool_shielded_actions_count_max: limits.per_pool_shielded_actions_count_max(),
+            }),
         }
     }
 
     /// Attempts to parse a [`Proposal`] based upon a supported [`StandardFeeRule`] from its
     /// protobuf representation.
+    ///
+    /// Preserves any encoded [`TxLimits`]; older serialized proposals that omit `tx_limits`
+    /// decode with `None`. Callers decoding untrusted or legacy proposals should attach their
+    /// trusted local limits via [`Proposal::with_tx_limits`] and re-validate via
+    /// [`Proposal::validate_for_proposed_target`] (or [`Proposal::validate_tx_limits`]).
     pub fn try_into_standard_proposal<ParamsT, DbT, DbError>(
         &self,
         params: &ParamsT,
@@ -1125,13 +1141,29 @@ impl proposal::Proposal {
                     })
                     .transpose()?;
 
+                let tx_limits = self
+                    .tx_limits
+                    .map(|limits| {
+                        TxLimits::try_new(
+                            limits.tx_size_bytes_max,
+                            limits.total_shielded_actions_count_max,
+                            limits.per_pool_shielded_actions_count_max,
+                        )
+                        .ok_or(ProposalDecodingError::TxLimitsInvalid)
+                    })
+                    .transpose()?;
+
                 Proposal::multi_step(
                     fee_rule,
                     target_height,
                     confirmations_policy,
                     NonEmpty::from_vec(steps).ok_or(ProposalDecodingError::NoSteps)?,
                 )
-                .map(|proposal| proposal.with_proposed_version(proposed_version))
+                .map(|proposal| {
+                    proposal
+                        .with_proposed_version(proposed_version)
+                        .with_tx_limits(tx_limits)
+                })
                 .map_err(ProposalDecodingError::ProposalInvalid)
             }
             other => Err(ProposalDecodingError::VersionInvalid(other)),

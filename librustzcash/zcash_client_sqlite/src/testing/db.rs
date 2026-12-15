@@ -288,6 +288,26 @@ impl InputSource for TestDb {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn count_spendable_notes(
+        &self,
+        account: Self::AccountId,
+        source: ShieldedPool,
+        target_height: TargetHeight,
+        confirmations_policy: ConfirmationsPolicy,
+        exclude: &[Self::NoteRef],
+        lock_filter: LockFilter<'_>,
+    ) -> Result<u32, Self::Error> {
+        self.wallet_db.count_spendable_notes(
+            account,
+            source,
+            target_height,
+            confirmations_policy,
+            exclude,
+            lock_filter,
+        )
+    }
+
     fn select_unspent_notes(
         &self,
         account: Self::AccountId,

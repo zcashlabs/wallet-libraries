@@ -1855,6 +1855,45 @@ pub trait InputSource {
         .map(|funding| ConsolidationNotes::from_parts(funding, ReceivedNotes::empty()))
     }
 
+    /// Returns the number of spendable notes in `source` eligible for selection under the given
+    /// `target_height`, `confirmations_policy`, `exclude`, and `lock_filter`.
+    ///
+    /// This count must apply the exact same spendability rules as
+    /// [`Self::select_spendable_notes`] (anchor height, confirmation/trust policy, witness
+    /// availability, lock filter, and economic value above marginal fee). Implementations backed
+    /// by a queryable store should override this with a lightweight query that avoids
+    /// reconstructing full note payloads.
+    #[allow(clippy::too_many_arguments)]
+    fn count_spendable_notes(
+        &self,
+        account: Self::AccountId,
+        source: ShieldedPool,
+        target_height: TargetHeight,
+        confirmations_policy: ConfirmationsPolicy,
+        exclude: &[Self::NoteRef],
+        lock_filter: LockFilter<'_>,
+    ) -> Result<u32, Self::Error> {
+        let notes = self.select_spendable_notes(
+            account,
+            TargetValue::AllFunds(MaxSpendMode::MaxSpendable),
+            &[source],
+            target_height,
+            confirmations_policy,
+            exclude,
+            lock_filter,
+        )?;
+        let count = match source {
+            ShieldedPool::Sapling => notes.sapling().len(),
+            #[cfg(feature = "orchard")]
+            ShieldedPool::Orchard => notes.orchard().len(),
+            #[cfg(feature = "orchard")]
+            ShieldedPool::Ironwood => notes.ironwood().len(),
+            #[cfg(not(feature = "orchard"))]
+            ShieldedPool::Orchard | ShieldedPool::Ironwood => 0,
+        };
+        Ok(u32::try_from(count).unwrap_or(u32::MAX))
+    }
+
     /// Returns the list of notes belonging to the wallet that are unspent as of the specified
     /// target height. Locked outputs are selected according to `lock_filter` (see [`LockFilter`];
     /// a [`LockFilter::Policy`] carrying the default `Exclude` selects none).

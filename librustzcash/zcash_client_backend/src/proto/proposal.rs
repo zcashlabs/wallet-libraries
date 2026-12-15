@@ -28,6 +28,27 @@ pub struct Proposal {
     /// omit this field; they are built at the version implied by the target height.
     #[prost(uint32, optional, tag = "6")]
     pub proposed_version: ::core::option::Option<u32>,
+    /// Explicit transaction size and shielded action limits attached to this proposal.
+    /// Proposals serialized by older versions, or constructed without explicit limits,
+    /// omit this field.
+    #[prost(message, optional, tag = "7")]
+    pub tx_limits: ::core::option::Option<TxLimits>,
+}
+/// Explicit hard limits bounding a transaction proposal step's serialized byte size
+/// and shielded action counts.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct TxLimits {
+    /// Maximum allowed serialized transaction size in bytes (must be positive).
+    #[prost(uint32, tag = "1")]
+    pub tx_size_bytes_max: u32,
+    /// Maximum allowed combined shielded actions across all shielded bundles in a step
+    /// (must be positive).
+    #[prost(uint32, tag = "2")]
+    pub total_shielded_actions_count_max: u32,
+    /// Optional per-pool shielded action limit in any single shielded bundle.
+    /// When present, must be positive and not exceed totalShieldedActionsCountMax.
+    #[prost(uint32, optional, tag = "3")]
+    pub per_pool_shielded_actions_count_max: ::core::option::Option<u32>,
 }
 /// The number of confirmations required before notes may be spent, per ZIP 315.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
