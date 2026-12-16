@@ -450,7 +450,10 @@ const V7_ACTION_SIGHASH_BYTES: u32 = 2;
 const MAX_SAFE_PROOF_ACTIONS: u32 = 1_000_000;
 
 #[cfg(feature = "orchard")]
-pub(crate) fn orchard_bundle_version_for_height<ParamsT: consensus::Parameters, H: Into<BlockHeight>>(
+pub(crate) fn orchard_bundle_version_for_height<
+    ParamsT: consensus::Parameters,
+    H: Into<BlockHeight>,
+>(
     params: &ParamsT,
     target_height: H,
 ) -> ::orchard::bundle::BundleVersion {
@@ -462,7 +465,10 @@ pub(crate) fn orchard_bundle_version_for_height<ParamsT: consensus::Parameters, 
 }
 
 #[cfg(feature = "orchard")]
-pub(crate) fn ironwood_bundle_version_for_height<ParamsT: consensus::Parameters, H: Into<BlockHeight>>(
+pub(crate) fn ironwood_bundle_version_for_height<
+    ParamsT: consensus::Parameters,
+    H: Into<BlockHeight>,
+>(
     params: &ParamsT,
     target_height: H,
 ) -> ::orchard::bundle::BundleVersion {
@@ -745,7 +751,11 @@ pub(crate) fn check_tx_limits_from_parts<ParamsT: consensus::Parameters>(
 
     let (actions_required, actions_max, actions_exceeded) =
         if total_actions > limits.total_shielded_actions_count_max() {
-            (total_actions, limits.total_shielded_actions_count_max(), true)
+            (
+                total_actions,
+                limits.total_shielded_actions_count_max(),
+                true,
+            )
         } else if let Some(per_pool_max) = limits.per_pool_shielded_actions_count_max()
             && max_pool_actions > per_pool_max
         {
@@ -3248,10 +3258,19 @@ mod tests {
             (super::TxLimits::desktop(), 64usize),
             (super::TxLimits::ledger(), 32usize),
         ] {
-            let ok = mk_proposal(step_with_notes(orchard_and_ironwood_notes((0, 0), (max_actions, 10_000))), limits);
+            let ok = mk_proposal(
+                step_with_notes(orchard_and_ironwood_notes((0, 0), (max_actions, 10_000))),
+                limits,
+            );
             assert!(ok.validate_tx_limits(&network, &limits).is_ok());
             assert!(ok.validate_for_proposed_target(&network).is_ok());
-            let over = mk_proposal(step_with_notes(orchard_and_ironwood_notes((0, 0), (max_actions + 1, 10_000))), limits);
+            let over = mk_proposal(
+                step_with_notes(orchard_and_ironwood_notes(
+                    (0, 0),
+                    (max_actions + 1, 10_000),
+                )),
+                limits,
+            );
             assert!(matches!(
                 over.validate_for_proposed_target(&network),
                 Err(ProposalError::TxLimitExceeded { actions_required, actions_max, .. })
@@ -3261,16 +3280,37 @@ mod tests {
 
         // Mixed Orchard + Ironwood: combined cap and per-pool cap.
         let mobile = super::TxLimits::mobile();
-        assert!(step_with_notes(orchard_and_ironwood_notes((16, 10_000), (16, 10_000))).validate_tx_limits(&network, nu6_3.into(), &mobile).is_ok());
+        assert!(
+            step_with_notes(orchard_and_ironwood_notes((16, 10_000), (16, 10_000)))
+                .validate_tx_limits(&network, nu6_3.into(), &mobile)
+                .is_ok()
+        );
         assert!(matches!(
-            step_with_notes(orchard_and_ironwood_notes((20, 10_000), (13, 10_000))).validate_tx_limits(&network, nu6_3.into(), &mobile),
-            Err(ProposalError::TxLimitExceeded { actions_required: 33, actions_max: 32, .. })
+            step_with_notes(orchard_and_ironwood_notes((20, 10_000), (13, 10_000)))
+                .validate_tx_limits(&network, nu6_3.into(), &mobile),
+            Err(ProposalError::TxLimitExceeded {
+                actions_required: 33,
+                actions_max: 32,
+                ..
+            })
         ));
         let per_pool = super::TxLimits::new(240_000, 64, Some(32));
-        assert!(step_with_notes(orchard_and_ironwood_notes((32, 10_000), (32, 10_000))).validate_tx_limits(&network, nu6_3.into(), &per_pool).is_ok());
+        assert!(
+            step_with_notes(orchard_and_ironwood_notes((32, 10_000), (32, 10_000)))
+                .validate_tx_limits(&network, nu6_3.into(), &per_pool)
+                .is_ok()
+        );
         assert!(matches!(
-            step_with_notes(orchard_and_ironwood_notes((33, 10_000), (0, 0))).validate_tx_limits(&network, nu6_3.into(), &per_pool),
-            Err(ProposalError::TxLimitExceeded { actions_required: 33, actions_max: 32, .. })
+            step_with_notes(orchard_and_ironwood_notes((33, 10_000), (0, 0))).validate_tx_limits(
+                &network,
+                nu6_3.into(),
+                &per_pool
+            ),
+            Err(ProposalError::TxLimitExceeded {
+                actions_required: 33,
+                actions_max: 32,
+                ..
+            })
         ));
 
         // Orchard V2 (16) vs Orchard V3 (17) vs Ironwood V3 (16), V7 byte delta, and byte cap.
@@ -3278,18 +3318,45 @@ mod tests {
             orchard_and_ironwood_notes((16, 10_000), (0, 0)),
             vec![shielded_change(ShieldedPool::Orchard, 5_000)],
         );
-        assert_eq!(orchard_step.total_shielded_actions(&network, nu6.into()).unwrap(), 16);
-        assert_eq!(orchard_step.total_shielded_actions(&network, nu6_3.into()).unwrap(), 17);
+        assert_eq!(
+            orchard_step
+                .total_shielded_actions(&network, nu6.into())
+                .unwrap(),
+            16
+        );
+        assert_eq!(
+            orchard_step
+                .total_shielded_actions(&network, nu6_3.into())
+                .unwrap(),
+            17
+        );
 
         let ironwood_step = step_with_notes_and_change(
             orchard_and_ironwood_notes((0, 0), (16, 10_000)),
             vec![shielded_change(ShieldedPool::Ironwood, 5_000)],
         );
-        assert_eq!(ironwood_step.total_shielded_actions(&network, nu6_3.into()).unwrap(), 16);
-        let bytes_v6 = ironwood_step.estimate_tx_size_bytes_upper_bound(&network, nu6_3.into()).unwrap();
-        let bytes_v7 = ironwood_step.estimate_tx_size_bytes_upper_bound(&network, nu8.into()).unwrap();
+        assert_eq!(
+            ironwood_step
+                .total_shielded_actions(&network, nu6_3.into())
+                .unwrap(),
+            16
+        );
+        let bytes_v6 = ironwood_step
+            .estimate_tx_size_bytes_upper_bound(&network, nu6_3.into())
+            .unwrap();
+        let bytes_v7 = ironwood_step
+            .estimate_tx_size_bytes_upper_bound(&network, nu8.into())
+            .unwrap();
         assert_eq!(bytes_v7, bytes_v6 + 16 * 2);
-        assert!(ironwood_step.validate_tx_limits(&network, nu6_3.into(), &super::TxLimits::new(bytes_v6, 100, None)).is_ok());
+        assert!(
+            ironwood_step
+                .validate_tx_limits(
+                    &network,
+                    nu6_3.into(),
+                    &super::TxLimits::new(bytes_v6, 100, None)
+                )
+                .is_ok()
+        );
         assert!(matches!(
             ironwood_step.validate_tx_limits(&network, nu6_3.into(), &super::TxLimits::new(bytes_v6 - 1, 100, None)),
             Err(ProposalError::TxLimitExceeded { actions_required: 16, actions_max: 100, bytes_estimated, bytes_max })
@@ -3297,10 +3364,18 @@ mod tests {
         ));
 
         // `TxLimits::try_new` rejects invalid configurations without panicking.
-        for (b, a, p) in [(0, 32, None), (240_000, 0, None), (240_000, 32, Some(0)), (240_000, 32, Some(33))] {
+        for (b, a, p) in [
+            (0, 32, None),
+            (240_000, 0, None),
+            (240_000, 32, Some(0)),
+            (240_000, 32, Some(33)),
+        ] {
             assert!(super::TxLimits::try_new(b, a, p).is_none());
         }
-        assert_eq!(super::TxLimits::try_new(240_000, 32, Some(32)), Some(super::TxLimits::ledger()));
+        assert_eq!(
+            super::TxLimits::try_new(240_000, 32, Some(32)),
+            Some(super::TxLimits::ledger())
+        );
     }
 
     #[test]
@@ -3313,36 +3388,70 @@ mod tests {
 
         let network = zcash_protocol::consensus::TEST_NETWORK;
         let nu6_3 = network.activation_height(NetworkUpgrade::Nu6_3).unwrap();
-        let p2sh_addr = Address::Transparent(TransparentAddress::ScriptHash([0x22; 20])).to_zcash_address(&network);
-        let p2pkh_addr = Address::Transparent(TransparentAddress::PublicKeyHash([0x11; 20])).to_zcash_address(&network);
+        let p2sh_addr = Address::Transparent(TransparentAddress::ScriptHash([0x22; 20]))
+            .to_zcash_address(&network);
+        let p2pkh_addr = Address::Transparent(TransparentAddress::PublicKeyHash([0x11; 20]))
+            .to_zcash_address(&network);
 
         let build_two_step = |step0_addr: ZcashAddress| {
             let t_out = WalletTransparentOutput::from_parts(
                 transparent::bundle::OutPoint::new([0x33; 32], 0),
                 transparent::bundle::TxOut::new(
                     Zatoshis::const_from_u64(60_000),
-                    TransparentAddress::PublicKeyHash([0x44; 20]).script().into(),
+                    TransparentAddress::PublicKeyHash([0x44; 20])
+                        .script()
+                        .into(),
                 ),
-                Some(BlockHeight::from_u32(1)), None, None, None,
+                Some(BlockHeight::from_u32(1)),
+                None,
+                None,
+                None,
             )
             .unwrap();
             let mk_req = |addr, value| {
-                TransactionRequest::new(vec![Payment::new(addr, Some(Zatoshis::const_from_u64(value)), None, None, None, vec![]).unwrap()]).unwrap()
+                TransactionRequest::new(vec![
+                    Payment::new(
+                        addr,
+                        Some(Zatoshis::const_from_u64(value)),
+                        None,
+                        None,
+                        None,
+                        vec![],
+                    )
+                    .unwrap(),
+                ])
+                .unwrap()
             };
             let bal = TransactionBalance::new(vec![], Zatoshis::const_from_u64(10_000)).unwrap();
             let step0 = Step::from_parts(
-                &[], mk_req(step0_addr, 50_000), BTreeMap::from([(0, PoolType::TRANSPARENT)]),
-                vec![t_out], None::<ShieldedInputs<u32>>, None, vec![], bal.clone(), false, true,
+                &[],
+                mk_req(step0_addr, 50_000),
+                BTreeMap::from([(0, PoolType::TRANSPARENT)]),
+                vec![t_out],
+                None::<ShieldedInputs<u32>>,
+                None,
+                vec![],
+                bal.clone(),
+                false,
+                true,
             )
             .unwrap();
             let step1 = Step::from_parts(
-                std::slice::from_ref(&step0), mk_req(p2pkh_addr.clone(), 40_000),
-                BTreeMap::from([(0, PoolType::TRANSPARENT)]), vec![], None, None,
-                vec![StepOutput::new(0, StepOutputIndex::Payment(0))], bal, false, true,
+                std::slice::from_ref(&step0),
+                mk_req(p2pkh_addr.clone(), 40_000),
+                BTreeMap::from([(0, PoolType::TRANSPARENT)]),
+                vec![],
+                None,
+                None,
+                vec![StepOutput::new(0, StepOutputIndex::Payment(0))],
+                bal,
+                false,
+                true,
             )
             .unwrap();
             Proposal::multi_step(
-                crate::fees::StandardFeeRule::Zip317, nu6_3.into(),
+                crate::fees::StandardFeeRule::Zip317,
+                nu6_3.into(),
                 crate::data_api::wallet::ConfirmationsPolicy::default(),
                 NonEmpty::from((step0, vec![step1])),
             )
@@ -3350,21 +3459,50 @@ mod tests {
         };
 
         let p2sh_prop = build_two_step(p2sh_addr);
-        let p2sh_est = p2sh_prop.steps().last()
-            .estimate_tx_size_bytes_upper_bound_with_context(&network, nu6_3.into(), &[p2sh_prop.steps().first()], BundlePadding::DEFAULT)
+        let p2sh_est = p2sh_prop
+            .steps()
+            .last()
+            .estimate_tx_size_bytes_upper_bound_with_context(
+                &network,
+                nu6_3.into(),
+                &[p2sh_prop.steps().first()],
+                BundlePadding::DEFAULT,
+            )
             .unwrap();
-        assert_eq!(p2sh_est, super::TX_HEADER_OVERHEAD_BYTES + super::TRANSPARENT_UNKNOWN_INPUT_UPPER_BOUND_BYTES + super::TRANSPARENT_OUTPUT_UPPER_BOUND_BYTES);
+        assert_eq!(
+            p2sh_est,
+            super::TX_HEADER_OVERHEAD_BYTES
+                + super::TRANSPARENT_UNKNOWN_INPUT_UPPER_BOUND_BYTES
+                + super::TRANSPARENT_OUTPUT_UPPER_BOUND_BYTES
+        );
 
         let p2pkh_prop = build_two_step(p2pkh_addr.clone());
         let p2pkh_step1 = p2pkh_prop.steps().last();
         let p2pkh_est = p2pkh_step1
-            .estimate_tx_size_bytes_upper_bound_with_context(&network, nu6_3.into(), &[p2pkh_prop.steps().first()], BundlePadding::DEFAULT)
+            .estimate_tx_size_bytes_upper_bound_with_context(
+                &network,
+                nu6_3.into(),
+                &[p2pkh_prop.steps().first()],
+                BundlePadding::DEFAULT,
+            )
             .unwrap();
-        assert_eq!(p2pkh_est, super::TX_HEADER_OVERHEAD_BYTES + 150 + super::TRANSPARENT_OUTPUT_UPPER_BOUND_BYTES);
+        assert_eq!(
+            p2pkh_est,
+            super::TX_HEADER_OVERHEAD_BYTES + 150 + super::TRANSPARENT_OUTPUT_UPPER_BOUND_BYTES
+        );
         assert!(p2sh_est > p2pkh_est);
-        assert_eq!(p2pkh_step1.estimate_tx_size_bytes_upper_bound(&network, nu6_3.into()).unwrap(), p2sh_est);
+        assert_eq!(
+            p2pkh_step1
+                .estimate_tx_size_bytes_upper_bound(&network, nu6_3.into())
+                .unwrap(),
+            p2sh_est
+        );
 
-        assert!(p2sh_prop.validate_tx_limits(&network, &super::TxLimits::new(p2sh_est, 32, None)).is_ok());
+        assert!(
+            p2sh_prop
+                .validate_tx_limits(&network, &super::TxLimits::new(p2sh_est, 32, None))
+                .is_ok()
+        );
         assert!(matches!(
             p2sh_prop.validate_tx_limits(&network, &super::TxLimits::new(p2sh_est - 1, 32, None)),
             Err(ProposalError::TxLimitExceeded { bytes_estimated, bytes_max, .. })

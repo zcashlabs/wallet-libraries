@@ -1597,7 +1597,9 @@ where
     Ok(NonEmpty::from_vec(txids).expect("proposal.steps is NonEmpty"))
 }
 
-fn actual_transaction_shielded_counts(tx: &Transaction) -> Result<StepShieldedCounts, ProposalError> {
+fn actual_transaction_shielded_counts(
+    tx: &Transaction,
+) -> Result<StepShieldedCounts, ProposalError> {
     let (sapling_spends, sapling_outputs) = tx.sapling_bundle().map_or((0usize, 0usize), |b| {
         (b.shielded_spends().len(), b.shielded_outputs().len())
     });
@@ -1638,7 +1640,11 @@ pub fn validate_extracted_transaction_limits(
 
     let (actions_required, actions_max, actions_exceeded) =
         if total_actions > limits.total_shielded_actions_count_max() {
-            (total_actions, limits.total_shielded_actions_count_max(), true)
+            (
+                total_actions,
+                limits.total_shielded_actions_count_max(),
+                true,
+            )
         } else if let Some(per_pool_max) = limits.per_pool_shielded_actions_count_max()
             && max_pool_actions > per_pool_max
         {

@@ -504,6 +504,7 @@ impl ConsolidationOptions {
     /// # Panics
     /// Panics if:
     /// - `shape_neutral_actions_count_max == 0`
+    /// - `shape_neutral_actions_count_max > PROACTIVE_INPUTS_COUNT_CEILING`
     /// - `note_count_split_target == 0`
     /// - `note_count_consolidate_min < note_count_split_target`
     /// - `proactive_inputs_count_max < 2`
@@ -517,6 +518,10 @@ impl ConsolidationOptions {
         assert!(
             shape_neutral_actions_count_max >= 1,
             "shape_neutral_actions_count_max must be at least 1"
+        );
+        assert!(
+            shape_neutral_actions_count_max <= Self::PROACTIVE_INPUTS_COUNT_CEILING,
+            "shape_neutral_actions_count_max must not exceed PROACTIVE_INPUTS_COUNT_CEILING"
         );
         assert!(
             note_count_split_target >= 1,
@@ -1409,12 +1414,15 @@ impl<DbT: InputSource> InputSelector for GreedyInputSelector<DbT> {
                         .expect("all shielded pools are present in pool_values")
                 };
 
-                let shielded_amount_required =
-                    if spend_policy.note_selection().consolidation_options().is_some() {
-                        consolidation_target
-                    } else {
-                        amount_required
-                    };
+                let shielded_amount_required = if spend_policy
+                    .note_selection()
+                    .consolidation_options()
+                    .is_some()
+                {
+                    consolidation_target
+                } else {
+                    amount_required
+                };
                 let use_pools: Vec<ShieldedPool> = if let Some(single) = pool_preference
                     .iter()
                     .find(|p| value_of(**p) >= shielded_amount_required)
@@ -1712,9 +1720,8 @@ impl<DbT: InputSource> InputSelector for GreedyInputSelector<DbT> {
                                 // remaining = initial_spendable - funding - extra + spendable_change
                                 // Start with upper bound spendable_change = 1 and verify exact
                                 // `spendable_change_in_source` for each candidate below.
-                                let max_extra_to_target = initial_spendable
-                                    .saturating_add(1)
-                                    .saturating_sub(
+                                let max_extra_to_target =
+                                    initial_spendable.saturating_add(1).saturating_sub(
                                         funding_count_u32
                                             .saturating_add(options.note_count_split_target()),
                                     );
@@ -1734,19 +1741,17 @@ impl<DbT: InputSource> InputSelector for GreedyInputSelector<DbT> {
                                     );
                                     let mut candidate_sapling_inputs = sapling_inputs.clone();
                                     candidate_sapling_inputs.extend(
-                                        candidate_notes
-                                            .sapling()
-                                            .iter()
-                                            .map(|note| (*note.internal_note_id(), note.note().value())),
+                                        candidate_notes.sapling().iter().map(|note| {
+                                            (*note.internal_note_id(), note.note().value())
+                                        }),
                                     );
                                     #[cfg(feature = "orchard")]
                                     let mut candidate_orchard_inputs = orchard_inputs.clone();
                                     #[cfg(feature = "orchard")]
                                     candidate_orchard_inputs.extend(
-                                        candidate_notes
-                                            .orchard()
-                                            .iter()
-                                            .map(|note| (*note.internal_note_id(), note.note().value())),
+                                        candidate_notes.orchard().iter().map(|note| {
+                                            (*note.internal_note_id(), note.note().value())
+                                        }),
                                     );
                                     #[cfg(feature = "orchard")]
                                     let mut candidate_ironwood_inputs = ironwood_inputs.clone();
@@ -2220,7 +2225,11 @@ impl<DbT: InputSource> InputSelector for GreedyInputSelector<DbT> {
                         transparent_inputs_changed = true;
                     }
 
-                    if spend_policy.note_selection().consolidation_options().is_some() {
+                    if spend_policy
+                        .note_selection()
+                        .consolidation_options()
+                        .is_some()
+                    {
                         #[cfg(feature = "transparent-inputs")]
                         {
                             let transparent_value = transparent_inputs
@@ -2308,12 +2317,15 @@ impl<DbT: InputSource> InputSelector for GreedyInputSelector<DbT> {
                 }
                 None => None,
             };
-            let selection_target =
-                if spend_policy.note_selection().consolidation_options().is_some() {
-                    consolidation_target
-                } else {
-                    amount_required
-                };
+            let selection_target = if spend_policy
+                .note_selection()
+                .consolidation_options()
+                .is_some()
+            {
+                consolidation_target
+            } else {
+                amount_required
+            };
             shielded_inputs = match preferred_notes {
                 Some(notes) => notes,
                 None => wallet_db
@@ -2561,11 +2573,8 @@ where
         {
             return sapling;
         }
-        let other_notes = ReceivedNotes::new(
-            vec![],
-            spendable_notes.orchard,
-            spendable_notes.ironwood,
-        );
+        let other_notes =
+            ReceivedNotes::new(vec![], spendable_notes.orchard, spendable_notes.ironwood);
         let other_total = other_notes
             .total_value()
             .map_err(|e| InputSelectorError::Selection(GreedyInputSelectorError::Balance(e)))?;
@@ -2603,9 +2612,7 @@ where
                     Err(error)
                 }
             }
-            (Ok(p), Err(error)) | (Err(error), Ok(p)) if error.permits_alternate_funding() => {
-                Ok(p)
-            }
+            (Ok(p), Err(error)) | (Err(error), Ok(p)) if error.permits_alternate_funding() => Ok(p),
             (Err(e), _) | (_, Err(e)) => Err(e),
         };
     }

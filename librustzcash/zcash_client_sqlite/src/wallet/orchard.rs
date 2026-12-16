@@ -2227,7 +2227,11 @@ pub(crate) mod tests {
         }
 
         fn mine_pool_notes(
-            st: &mut zcash_client_backend::data_api::testing::TestState<BlockCache, TestDb, LocalNetwork>,
+            st: &mut zcash_client_backend::data_api::testing::TestState<
+                BlockCache,
+                TestDb,
+                LocalNetwork,
+            >,
             pool: ShieldedPool,
             values: &[u64],
             extra_empty: usize,
@@ -2238,15 +2242,18 @@ pub(crate) mod tests {
                 let h = match pool {
                     ShieldedPool::Ironwood => {
                         let fvk = IronwoodFvk(OrchardPoolTester::test_account_fvk(st));
-                        st.generate_next_block(&fvk, AddressType::DefaultExternal, z).0
+                        st.generate_next_block(&fvk, AddressType::DefaultExternal, z)
+                            .0
                     }
                     ShieldedPool::Orchard => {
                         let fvk = OrchardPoolTester::test_account_fvk(st);
-                        st.generate_next_block(&fvk, AddressType::DefaultExternal, z).0
+                        st.generate_next_block(&fvk, AddressType::DefaultExternal, z)
+                            .0
                     }
                     ShieldedPool::Sapling => {
                         let fvk = SaplingPoolTester::test_account_fvk(st);
-                        st.generate_next_block(&fvk, AddressType::DefaultExternal, z).0
+                        st.generate_next_block(&fvk, AddressType::DefaultExternal, z)
+                            .0
                     }
                 };
                 first.get_or_insert(h);
@@ -2310,18 +2317,39 @@ pub(crate) mod tests {
             for note_count in [4usize, 5, 8] {
                 let mut vals = vec![2_000_000u64];
                 vals.extend((1..note_count).map(|i| 10_000 + (i as u64) * 1_000));
-                let mut st = wallet_with_notes(ironwood_active_network(), ShieldedPool::Ironwood, &vals, 5);
+                let mut st =
+                    wallet_with_notes(ironwood_active_network(), ShieldedPool::Ironwood, &vals, 5);
                 let id = st.test_account().unwrap().id();
                 let req = orchard_payment_request(st.network(), 100_000);
-                let sn = st.propose_transfer_with_policy(
-                    id, &GreedyInputSelector::new(), &change, req.clone(), ConfirmationsPolicy::MIN,
-                    &SpendPolicy::shielded_pools([ShieldedPool::Ironwood]).with_note_selection(NoteSelection::PreferConsolidation),
-                ).unwrap();
-                let pro = st.propose_transfer_with_policy(
-                    id, &GreedyInputSelector::new(), &change, req, ConfirmationsPolicy::MIN, &pro_iw,
-                ).unwrap();
-                assert_eq!(pro.steps().first().balance().fee_required(), sn.steps().first().balance().fee_required());
-                assert_eq!(pro.input_count_in_pool(PoolType::IRONWOOD), sn.input_count_in_pool(PoolType::IRONWOOD));
+                let sn = st
+                    .propose_transfer_with_policy(
+                        id,
+                        &GreedyInputSelector::new(),
+                        &change,
+                        req.clone(),
+                        ConfirmationsPolicy::MIN,
+                        &SpendPolicy::shielded_pools([ShieldedPool::Ironwood])
+                            .with_note_selection(NoteSelection::PreferConsolidation),
+                    )
+                    .unwrap();
+                let pro = st
+                    .propose_transfer_with_policy(
+                        id,
+                        &GreedyInputSelector::new(),
+                        &change,
+                        req,
+                        ConfirmationsPolicy::MIN,
+                        &pro_iw,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    pro.steps().first().balance().fee_required(),
+                    sn.steps().first().balance().fee_required()
+                );
+                assert_eq!(
+                    pro.input_count_in_pool(PoolType::IRONWOOD),
+                    sn.input_count_in_pool(PoolType::IRONWOOD)
+                );
             }
 
             // 2. Unconfirmed, locked, and dust notes do not push spendable count past 8.
@@ -2329,14 +2357,21 @@ pub(crate) mod tests {
             vals.extend([20_000; 7]);
             vals.extend([25_000; 2]); // to lock
             vals.extend([5_000; 2]); // dust (<= MARGINAL_FEE)
-            let mut st = wallet_with_notes(ironwood_active_network(), ShieldedPool::Ironwood, &vals, 10);
+            let mut st =
+                wallet_with_notes(ironwood_active_network(), ShieldedPool::Ironwood, &vals, 10);
             mine_pool_notes(&mut st, ShieldedPool::Ironwood, &[30_000; 3], 0); // 1-conf unspendable
             let id = st.test_account().unwrap().id();
             let tip = st.wallet().chain_height().unwrap().unwrap();
             let target_h = TargetHeight::from(tip + 1);
             let locked_refs: Vec<OutputRef> = st
                 .wallet()
-                .select_unspent_notes(id, &[ShieldedPool::Ironwood], target_h, &[], LockFilter::Policy(&LockedInputPolicy::Exclude))
+                .select_unspent_notes(
+                    id,
+                    &[ShieldedPool::Ironwood],
+                    target_h,
+                    &[],
+                    LockFilter::Policy(&LockedInputPolicy::Exclude),
+                )
                 .unwrap()
                 .ironwood()
                 .iter()
@@ -2344,54 +2379,123 @@ pub(crate) mod tests {
                 .map(|n| OutputRef::new(*n.txid(), PoolType::IRONWOOD, n.output_index().into()))
                 .collect();
             assert_eq!(locked_refs.len(), 2);
-            st.wallet_mut().lock_outputs(&locked_refs, LockOwner::new([0xaa; 32]), tip + 100).unwrap();
+            st.wallet_mut()
+                .lock_outputs(&locked_refs, LockOwner::new([0xaa; 32]), tip + 100)
+                .unwrap();
             assert_eq!(
-                st.wallet().count_spendable_notes(id, ShieldedPool::Ironwood, target_h, ConfirmationsPolicy::default(), &[], LockFilter::Policy(&LockedInputPolicy::Exclude)).unwrap(),
+                st.wallet()
+                    .count_spendable_notes(
+                        id,
+                        ShieldedPool::Ironwood,
+                        target_h,
+                        ConfirmationsPolicy::default(),
+                        &[],
+                        LockFilter::Policy(&LockedInputPolicy::Exclude)
+                    )
+                    .unwrap(),
                 8
             );
-            let deadband = st.propose_transfer_with_policy(
-                id, &GreedyInputSelector::new(), &change, orchard_payment_request(st.network(), 100_000),
-                ConfirmationsPolicy::default(), &pro_iw,
-            ).unwrap();
+            let deadband = st
+                .propose_transfer_with_policy(
+                    id,
+                    &GreedyInputSelector::new(),
+                    &change,
+                    orchard_payment_request(st.network(), 100_000),
+                    ConfirmationsPolicy::default(),
+                    &pro_iw,
+                )
+                .unwrap();
             assert_eq!(deadband.input_count_in_pool(PoolType::IRONWOOD), 2);
-            assert_eq!(deadband.steps().first().balance().fee_required(), Zatoshis::const_from_u64(10_000));
+            assert_eq!(
+                deadband.steps().first().balance().fee_required(),
+                Zatoshis::const_from_u64(10_000)
+            );
 
             // 3. 9 notes + 4 funding adds only 2 extra notes (`9 - 6 + 1 == 4`), never overshooting.
             let mut st = wallet_with_notes(
-                ironwood_active_network(), ShieldedPool::Ironwood,
-                &[300_000, 300_000, 300_000, 300_000, 10_000, 11_000, 12_000, 13_000, 14_000], 5,
+                ironwood_active_network(),
+                ShieldedPool::Ironwood,
+                &[
+                    300_000, 300_000, 300_000, 300_000, 10_000, 11_000, 12_000, 13_000, 14_000,
+                ],
+                5,
             );
             let id = st.test_account().unwrap().id();
-            let p = st.propose_transfer_with_policy(
-                id, &GreedyInputSelector::new(), &change, orchard_payment_request(st.network(), 1_000_000),
-                ConfirmationsPolicy::MIN, &pro_iw,
-            ).unwrap();
+            let p = st
+                .propose_transfer_with_policy(
+                    id,
+                    &GreedyInputSelector::new(),
+                    &change,
+                    orchard_payment_request(st.network(), 1_000_000),
+                    ConfirmationsPolicy::MIN,
+                    &pro_iw,
+                )
+                .unwrap();
             let step = p.steps().first();
-            let mut selected: Vec<u64> = step.shielded_inputs().unwrap().notes().iter().map(|n| n.note().value().into_u64()).collect();
+            let mut selected: Vec<u64> = step
+                .shielded_inputs()
+                .unwrap()
+                .notes()
+                .iter()
+                .map(|n| n.note().value().into_u64())
+                .collect();
             selected.sort_unstable();
-            assert_eq!(selected, [10_000, 11_000, 300_000, 300_000, 300_000, 300_000]);
+            assert_eq!(
+                selected,
+                [10_000, 11_000, 300_000, 300_000, 300_000, 300_000]
+            );
             assert_eq!(step.balance().proposed_change().len(), 1);
-            assert_eq!(9 - selected.len() + step.balance().proposed_change().len(), 4);
+            assert_eq!(
+                9 - selected.len() + step.balance().proposed_change().len(),
+                4
+            );
 
             // 4. Source-pool change counts toward target ONLY when `> MARGINAL_FEE` (`5_000` zats).
             let mut st = wallet_with_notes(
-                ironwood_active_network(), ShieldedPool::Ironwood,
-                &[50_000, 50_000, 5_001, 5_001, 5_001, 5_001, 5_001, 5_001, 5_001], 5,
+                ironwood_active_network(),
+                ShieldedPool::Ironwood,
+                &[
+                    50_000, 50_000, 5_001, 5_001, 5_001, 5_001, 5_001, 5_001, 5_001,
+                ],
+                5,
             );
             let id = st.test_account().unwrap().id();
             let zero_strategy = SingleOutputChangeStrategy::<_, TestDb>::new(
-                zip317::FeeRule::standard(), None, ShieldedPool::Ironwood,
+                zip317::FeeRule::standard(),
+                None,
+                ShieldedPool::Ironwood,
                 DustOutputPolicy::new(DustAction::AddDustToFee, None),
             );
-            let p_zero = st.propose_transfer_with_policy(
-                id, &GreedyInputSelector::new(), &zero_strategy,
-                orchard_payment_request(st.network(), 90_000), ConfirmationsPolicy::MIN, &pro_iw,
-            ).unwrap();
-            assert_eq!(p_zero.steps().first().input_count_in_pool(PoolType::IRONWOOD), 5);
-            assert!(p_zero.steps().first().balance().proposed_change().is_empty());
+            let p_zero = st
+                .propose_transfer_with_policy(
+                    id,
+                    &GreedyInputSelector::new(),
+                    &zero_strategy,
+                    orchard_payment_request(st.network(), 90_000),
+                    ConfirmationsPolicy::MIN,
+                    &pro_iw,
+                )
+                .unwrap();
+            assert_eq!(
+                p_zero
+                    .steps()
+                    .first()
+                    .input_count_in_pool(PoolType::IRONWOOD),
+                5
+            );
+            assert!(
+                p_zero
+                    .steps()
+                    .first()
+                    .balance()
+                    .proposed_change()
+                    .is_empty()
+            );
 
             let allow_dust = SingleOutputChangeStrategy::<_, TestDb>::new(
-                zip317::FeeRule::standard(), None, ShieldedPool::Ironwood,
+                zip317::FeeRule::standard(),
+                None,
+                ShieldedPool::Ironwood,
                 DustOutputPolicy::new(DustAction::AddDustToFee, Some(Zatoshis::const_from_u64(1))),
             );
             for (target_change, expected_inputs, expected_spendable_change) in [
@@ -2399,14 +2503,29 @@ pub(crate) mod tests {
                 (5_000u64, 5usize, 0usize),
                 (5_001u64, 6usize, 1usize),
             ] {
-                let prop = st.propose_transfer_with_policy(
-                    id, &GreedyInputSelector::new(), &allow_dust,
-                    orchard_payment_request(st.network(), 90_004 - target_change), ConfirmationsPolicy::MIN, &pro_iw,
-                ).unwrap();
+                let prop = st
+                    .propose_transfer_with_policy(
+                        id,
+                        &GreedyInputSelector::new(),
+                        &allow_dust,
+                        orchard_payment_request(st.network(), 90_004 - target_change),
+                        ConfirmationsPolicy::MIN,
+                        &pro_iw,
+                    )
+                    .unwrap();
                 let step = prop.steps().first();
-                assert_eq!(step.input_count_in_pool(PoolType::IRONWOOD), expected_inputs);
-                let spendable_change = step.balance().proposed_change().iter()
-                    .filter(|c| c.output_pool() == PoolType::IRONWOOD && c.value() > zcash_primitives::transaction::fees::zip317::MARGINAL_FEE)
+                assert_eq!(
+                    step.input_count_in_pool(PoolType::IRONWOOD),
+                    expected_inputs
+                );
+                let spendable_change = step
+                    .balance()
+                    .proposed_change()
+                    .iter()
+                    .filter(|c| {
+                        c.output_pool() == PoolType::IRONWOOD
+                            && c.value() > zcash_primitives::transaction::fees::zip317::MARGINAL_FEE
+                    })
                     .count();
                 assert_eq!(spendable_change, expected_spendable_change);
                 assert_eq!(9 - expected_inputs + spendable_change, 4);
@@ -2420,68 +2539,156 @@ pub(crate) mod tests {
         fn proactive_consolidation_120_small_notes_single_change_and_tx_limits() {
             use zcash_client_backend::{
                 data_api::{
-                    MaxSpendMode, error::Error,
-                    wallet::{input_selection::LockedInputPolicy, propose_send_max_transfer_with_limits},
+                    MaxSpendMode,
+                    error::Error,
+                    wallet::{
+                        input_selection::LockedInputPolicy, propose_send_max_transfer_with_limits,
+                    },
                 },
                 proposal::{ProposalError, TxLimits},
             };
 
             // 1. 120 × 0.05 ZEC under MultiOutputChangeStrategy emits 1 consolidated change output.
-            let mut st = wallet_with_notes(ironwood_active_network(), ShieldedPool::Ironwood, &[5_000_000; 120], 5);
+            let mut st = wallet_with_notes(
+                ironwood_active_network(),
+                ShieldedPool::Ironwood,
+                &[5_000_000; 120],
+                5,
+            );
             let id = st.test_account().unwrap().id();
             let multi_change = MultiOutputChangeStrategy::<_, TestDb>::new(
-                zip317::FeeRule::standard(), None, ShieldedPool::Ironwood, DustOutputPolicy::default(),
-                SplitPolicy::with_min_output_value(NonZeroUsize::new(4).unwrap(), Zatoshis::const_from_u64(10_000_000)),
+                zip317::FeeRule::standard(),
+                None,
+                ShieldedPool::Ironwood,
+                DustOutputPolicy::default(),
+                SplitPolicy::with_min_output_value(
+                    NonZeroUsize::new(4).unwrap(),
+                    Zatoshis::const_from_u64(10_000_000),
+                ),
             );
-            let sweep = st.propose_transfer_with_policy(
-                id, &GreedyInputSelector::new(), &multi_change,
-                orchard_payment_request(st.network(), 8_000_000), ConfirmationsPolicy::MIN,
-                &proactive_policy(ShieldedPool::Ironwood, None),
-            ).unwrap();
+            let sweep = st
+                .propose_transfer_with_policy(
+                    id,
+                    &GreedyInputSelector::new(),
+                    &multi_change,
+                    orchard_payment_request(st.network(), 8_000_000),
+                    ConfirmationsPolicy::MIN,
+                    &proactive_policy(ShieldedPool::Ironwood, None),
+                )
+                .unwrap();
             let step = sweep.steps().first();
             assert_eq!(step.input_count_in_pool(PoolType::IRONWOOD), 16);
             assert_eq!(step.balance().proposed_change().len(), 1);
-            assert_eq!(step.balance().fee_required(), Zatoshis::const_from_u64(80_000));
+            assert_eq!(
+                step.balance().fee_required(),
+                Zatoshis::const_from_u64(80_000)
+            );
 
             // 2. TxLimits: proactive stops at limit (10), never breaks funding (2), rejects 33 > 32,
             // and Send Max enforces mobile (34 > 32) while succeeding under desktop (64).
             let mut vals = vec![2_000_000u64];
             vals.extend([50_000; 33]);
-            let mut st = wallet_with_notes(ironwood_active_network(), ShieldedPool::Ironwood, &vals, 5);
+            let mut st =
+                wallet_with_notes(ironwood_active_network(), ShieldedPool::Ironwood, &vals, 5);
             let id = st.test_account().unwrap().id();
             let change = orchard_change_strategy();
 
-            let capped_10 = st.propose_transfer_with_policy(
-                id, &GreedyInputSelector::new(), &change, orchard_payment_request(st.network(), 100_000),
-                ConfirmationsPolicy::MIN, &proactive_policy(ShieldedPool::Ironwood, Some(TxLimits::new(240_000, 10, None))),
-            ).unwrap();
+            let capped_10 = st
+                .propose_transfer_with_policy(
+                    id,
+                    &GreedyInputSelector::new(),
+                    &change,
+                    orchard_payment_request(st.network(), 100_000),
+                    ConfirmationsPolicy::MIN,
+                    &proactive_policy(
+                        ShieldedPool::Ironwood,
+                        Some(TxLimits::new(240_000, 10, None)),
+                    ),
+                )
+                .unwrap();
             assert_eq!(capped_10.input_count_in_pool(PoolType::IRONWOOD), 10);
 
-            let capped_2 = st.propose_transfer_with_policy(
-                id, &GreedyInputSelector::new(), &change, orchard_payment_request(st.network(), 100_000),
-                ConfirmationsPolicy::MIN, &proactive_policy(ShieldedPool::Ironwood, Some(TxLimits::new(240_000, 2, None))),
-            ).unwrap();
-            assert_eq!(capped_2.steps().first().total_shielded_actions(st.network(), capped_2.min_target_height()).unwrap(), 2);
+            let capped_2 = st
+                .propose_transfer_with_policy(
+                    id,
+                    &GreedyInputSelector::new(),
+                    &change,
+                    orchard_payment_request(st.network(), 100_000),
+                    ConfirmationsPolicy::MIN,
+                    &proactive_policy(
+                        ShieldedPool::Ironwood,
+                        Some(TxLimits::new(240_000, 2, None)),
+                    ),
+                )
+                .unwrap();
+            assert_eq!(
+                capped_2
+                    .steps()
+                    .first()
+                    .total_shielded_actions(st.network(), capped_2.min_target_height())
+                    .unwrap(),
+                2
+            );
 
             let too_large = st.propose_transfer_with_policy(
-                id, &GreedyInputSelector::new(), &change, orchard_payment_request(st.network(), 3_400_000),
-                ConfirmationsPolicy::MIN, &proactive_policy(ShieldedPool::Ironwood, Some(TxLimits::mobile())),
+                id,
+                &GreedyInputSelector::new(),
+                &change,
+                orchard_payment_request(st.network(), 3_400_000),
+                ConfirmationsPolicy::MIN,
+                &proactive_policy(ShieldedPool::Ironwood, Some(TxLimits::mobile())),
             );
-            assert!(matches!(too_large, Err(Error::Proposal(ProposalError::TxLimitExceeded { actions_required: 33, actions_max: 32, .. }))));
+            assert!(matches!(
+                too_large,
+                Err(Error::Proposal(ProposalError::TxLimitExceeded {
+                    actions_required: 33,
+                    actions_max: 32,
+                    ..
+                }))
+            ));
 
-            let to = OrchardPoolTester::sk_default_address(&OrchardPoolTester::sk(&[0xf5; 32])).to_zcash_address(st.network());
+            let to = OrchardPoolTester::sk_default_address(&OrchardPoolTester::sk(&[0xf5; 32]))
+                .to_zcash_address(st.network());
             let network = *st.network();
-            let send_max_err = propose_send_max_transfer_with_limits::<_, _, _, std::convert::Infallible>(
-                st.wallet_mut(), &network, id, &[ShieldedPool::Ironwood], &StandardFeeRule::Zip317,
-                to.clone(), None, MaxSpendMode::MaxSpendable, ConfirmationsPolicy::MIN,
-                &LockedInputPolicy::Exclude, None, Some(TxLimits::mobile()),
-            );
-            assert!(matches!(send_max_err, Err(Error::Proposal(ProposalError::TxLimitExceeded { actions_required: 34, actions_max: 32, .. }))));
-            let send_max_ok = propose_send_max_transfer_with_limits::<_, _, _, std::convert::Infallible>(
-                st.wallet_mut(), &network, id, &[ShieldedPool::Ironwood], &StandardFeeRule::Zip317,
-                to, None, MaxSpendMode::MaxSpendable, ConfirmationsPolicy::MIN,
-                &LockedInputPolicy::Exclude, None, Some(TxLimits::desktop()),
-            ).unwrap();
+            let send_max_err =
+                propose_send_max_transfer_with_limits::<_, _, _, std::convert::Infallible>(
+                    st.wallet_mut(),
+                    &network,
+                    id,
+                    &[ShieldedPool::Ironwood],
+                    &StandardFeeRule::Zip317,
+                    to.clone(),
+                    None,
+                    MaxSpendMode::MaxSpendable,
+                    ConfirmationsPolicy::MIN,
+                    &LockedInputPolicy::Exclude,
+                    None,
+                    Some(TxLimits::mobile()),
+                );
+            assert!(matches!(
+                send_max_err,
+                Err(Error::Proposal(ProposalError::TxLimitExceeded {
+                    actions_required: 34,
+                    actions_max: 32,
+                    ..
+                }))
+            ));
+            let send_max_ok =
+                propose_send_max_transfer_with_limits::<_, _, _, std::convert::Infallible>(
+                    st.wallet_mut(),
+                    &network,
+                    id,
+                    &[ShieldedPool::Ironwood],
+                    &StandardFeeRule::Zip317,
+                    to,
+                    None,
+                    MaxSpendMode::MaxSpendable,
+                    ConfirmationsPolicy::MIN,
+                    &LockedInputPolicy::Exclude,
+                    None,
+                    Some(TxLimits::desktop()),
+                )
+                .unwrap();
             assert_eq!(send_max_ok.input_count_in_pool(PoolType::IRONWOOD), 34);
             assert_eq!(send_max_ok.tx_limits(), Some(TxLimits::desktop()));
 
@@ -2494,22 +2701,41 @@ pub(crate) mod tests {
             let mut nu8_st = wallet_with_notes(nu8_net, ShieldedPool::Sapling, &[30_000], 0);
             mine_pool_notes(&mut nu8_st, ShieldedPool::Ironwood, &[50_000; 34], 5);
             let nu8_id = nu8_st.test_account().unwrap().id();
-            let nu8_to = OrchardPoolTester::sk_default_address(&OrchardPoolTester::sk(&[0xf6; 32])).to_zcash_address(nu8_st.network());
+            let nu8_to = OrchardPoolTester::sk_default_address(&OrchardPoolTester::sk(&[0xf6; 32]))
+                .to_zcash_address(nu8_st.network());
             let nu8_net_val = *nu8_st.network();
-            let multi_err = propose_send_max_transfer_with_limits::<_, _, _, std::convert::Infallible>(
-                nu8_st.wallet_mut(), &nu8_net_val, nu8_id,
-                &[ShieldedPool::Sapling, ShieldedPool::Ironwood], &StandardFeeRule::Zip317,
-                nu8_to, None, MaxSpendMode::MaxSpendable, ConfirmationsPolicy::MIN,
-                &LockedInputPolicy::Exclude, None, Some(TxLimits::mobile()),
-            );
-            assert!(matches!(multi_err, Err(Error::Proposal(ProposalError::TxLimitExceeded { actions_required: 34, actions_max: 32, .. }))));
+            let multi_err =
+                propose_send_max_transfer_with_limits::<_, _, _, std::convert::Infallible>(
+                    nu8_st.wallet_mut(),
+                    &nu8_net_val,
+                    nu8_id,
+                    &[ShieldedPool::Sapling, ShieldedPool::Ironwood],
+                    &StandardFeeRule::Zip317,
+                    nu8_to,
+                    None,
+                    MaxSpendMode::MaxSpendable,
+                    ConfirmationsPolicy::MIN,
+                    &LockedInputPolicy::Exclude,
+                    None,
+                    Some(TxLimits::mobile()),
+                );
+            assert!(matches!(
+                multi_err,
+                Err(Error::Proposal(ProposalError::TxLimitExceeded {
+                    actions_required: 34,
+                    actions_max: 32,
+                    ..
+                }))
+            ));
         }
 
         /// Covers Orchard V3 `15`-input (`+1` change = `16` actions) vs V2 `16`-input cap, plus
         /// skipping canonical ZIP-318 crossings and Sapling.
         #[test]
         fn proactive_consolidation_orchard_v3_15_input_cap_and_exclusions() {
-            use zcash_client_backend::data_api::anchor_retention::{AnchorRetentionInterval, PoolMigrationParams};
+            use zcash_client_backend::data_api::anchor_retention::{
+                AnchorRetentionInterval, PoolMigrationParams,
+            };
             use zcash_primitives::transaction::builder::BundlePadding;
             use zcash_protocol::value::COIN;
 
@@ -2518,61 +2744,110 @@ pub(crate) mod tests {
             vals25.extend([50_000; 24]);
 
             // 1. Orchard V3 caps at 15 inputs + 1 change = 16 actions; Orchard V2 allows 16 inputs.
-            let pre_nu6_3 = LocalNetwork { nu6_3: None, nu7: None, nu8: None, ..TestBuilder::DEFAULT_NETWORK };
+            let pre_nu6_3 = LocalNetwork {
+                nu6_3: None,
+                nu7: None,
+                nu8: None,
+                ..TestBuilder::DEFAULT_NETWORK
+            };
             for (net, expected_inputs, bundle_ver) in [
-                (ironwood_active_network(), 15usize, ::orchard::bundle::BundleVersion::orchard_v3()),
-                (pre_nu6_3, 16usize, ::orchard::bundle::BundleVersion::orchard_v2()),
+                (
+                    ironwood_active_network(),
+                    15usize,
+                    ::orchard::bundle::BundleVersion::orchard_v3(),
+                ),
+                (
+                    pre_nu6_3,
+                    16usize,
+                    ::orchard::bundle::BundleVersion::orchard_v2(),
+                ),
             ] {
                 let mut st = wallet_with_notes(net, ShieldedPool::Orchard, &vals25, 5);
                 let id = st.test_account().unwrap().id();
-                let prop = st.propose_transfer_with_policy(
-                    id, &GreedyInputSelector::new(), &change, orchard_payment_request(st.network(), 123_456),
-                    ConfirmationsPolicy::MIN, &proactive_policy(ShieldedPool::Orchard, None),
-                ).unwrap();
+                let prop = st
+                    .propose_transfer_with_policy(
+                        id,
+                        &GreedyInputSelector::new(),
+                        &change,
+                        orchard_payment_request(st.network(), 123_456),
+                        ConfirmationsPolicy::MIN,
+                        &proactive_policy(ShieldedPool::Orchard, None),
+                    )
+                    .unwrap();
                 let step = prop.steps().first();
                 assert_eq!(step.input_count_in_pool(PoolType::ORCHARD), expected_inputs);
                 assert_eq!(step.change_count_in_pool(PoolType::ORCHARD), 1);
-                assert_eq!(step.orchard_action_count(BundlePadding::DEFAULT, bundle_ver), Ok(16));
+                assert_eq!(
+                    step.orchard_action_count(BundlePadding::DEFAULT, bundle_ver),
+                    Ok(16)
+                );
             }
 
             // 2. Canonical ZIP-318 crossing stays a 1-input crossing.
             let mut vals12 = vec![2 * COIN];
             vals12.extend([50_000; 11]);
-            let mut st = wallet_with_notes(ironwood_active_network(), ShieldedPool::Orchard, &vals12, 0);
+            let mut st =
+                wallet_with_notes(ironwood_active_network(), ShieldedPool::Orchard, &vals12, 0);
             let id = st.test_account().unwrap().id();
             let zip318 = PoolMigrationParams::new(
                 zcash_protocol::zip318::BlockSpacing::for_network(st.network()),
                 AnchorRetentionInterval::ZIP_318,
             );
             let mut tip = st.wallet().chain_height().unwrap().unwrap();
-            while !zcash_protocol::zip318::PoolMigrationConstants::anchor_grid(&zip318).is_boundary(tip - 1) {
+            while !zcash_protocol::zip318::PoolMigrationConstants::anchor_grid(&zip318)
+                .is_boundary(tip - 1)
+            {
                 let (h, _) = st.generate_empty_block();
                 st.scan_cached_blocks(h, 1);
                 tip = h;
             }
-            let crossing = st.propose_transfer_with_policy(
-                id, &GreedyInputSelector::new(), &change, orchard_payment_request(st.network(), COIN),
-                ConfirmationsPolicy::MIN, &proactive_policy(ShieldedPool::Orchard, None),
-            ).unwrap();
+            let crossing = st
+                .propose_transfer_with_policy(
+                    id,
+                    &GreedyInputSelector::new(),
+                    &change,
+                    orchard_payment_request(st.network(), COIN),
+                    ConfirmationsPolicy::MIN,
+                    &proactive_policy(ShieldedPool::Orchard, None),
+                )
+                .unwrap();
             let c_step = crossing.steps().first();
             assert_eq!(c_step.input_count_in_pool(PoolType::ORCHARD), 1);
             assert_eq!(c_step.ironwood_bundle_padding(), BundlePadding::UNPADDED);
-            let fee = zcash_client_backend::fees::canonical_crossing_fee(st.network(), crossing.min_target_height().into()).unwrap();
+            let fee = zcash_client_backend::fees::canonical_crossing_fee(
+                st.network(),
+                crossing.min_target_height().into(),
+            )
+            .unwrap();
             assert!(c_step.is_canonical_crossing(&zip318, fee));
 
             // 3. Sapling pool is never proactively consolidated.
             let mut sapling_vals = vec![2_000_000u64];
             sapling_vals.extend([50_000; 11]);
-            let mut st = wallet_with_notes(ironwood_active_network(), ShieldedPool::Sapling, &sapling_vals, 5);
+            let mut st = wallet_with_notes(
+                ironwood_active_network(),
+                ShieldedPool::Sapling,
+                &sapling_vals,
+                5,
+            );
             let id = st.test_account().unwrap().id();
-            let to: Address = SaplingPoolTester::sk_default_address(&SaplingPoolTester::sk(&[0x33; 32]));
+            let to: Address =
+                SaplingPoolTester::sk_default_address(&SaplingPoolTester::sk(&[0x33; 32]));
             let req = TransactionRequest::new(vec![Payment::without_memo(
-                to.to_zcash_address(st.network()), Zatoshis::const_from_u64(100_000),
-            )]).unwrap();
-            let sapling_prop = st.propose_transfer_with_policy(
-                id, &GreedyInputSelector::new(), &change, req,
-                ConfirmationsPolicy::MIN, &proactive_policy(ShieldedPool::Sapling, None),
-            ).unwrap();
+                to.to_zcash_address(st.network()),
+                Zatoshis::const_from_u64(100_000),
+            )])
+            .unwrap();
+            let sapling_prop = st
+                .propose_transfer_with_policy(
+                    id,
+                    &GreedyInputSelector::new(),
+                    &change,
+                    req,
+                    ConfirmationsPolicy::MIN,
+                    &proactive_policy(ShieldedPool::Sapling, None),
+                )
+                .unwrap();
             assert_eq!(sapling_prop.input_count_in_pool(PoolType::SAPLING), 1);
         }
 
