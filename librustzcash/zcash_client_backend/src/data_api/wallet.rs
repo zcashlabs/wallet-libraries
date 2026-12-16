@@ -3863,12 +3863,51 @@ where
     DbT: WalletWrite + WalletCommitmentTrees,
     <DbT as WalletRead>::AccountId: serde::de::DeserializeOwned,
 {
+    extract_and_store_transaction_from_pczt_on_branch_with_limits(
+        wallet_db,
+        params,
+        info,
+        pczt,
+        sapling_vk,
+        #[cfg(feature = "orchard")]
+        orchard_vk,
+        None,
+    )
+}
+
+/// Like [`extract_and_store_transaction_from_pczt_on_branch`], additionally enforcing optional
+/// [`TxLimits`] on the extracted transaction's actual serialized byte length and actual shielded
+/// action counts BEFORE persisting it to the wallet database.
+#[cfg(feature = "pczt")]
+pub fn extract_and_store_transaction_from_pczt_on_branch_with_limits<DbT, N>(
+    wallet_db: &mut DbT,
+    params: &impl consensus::Parameters,
+    info: &crate::proto::service::LightdInfo,
+    pczt: pczt::Pczt,
+    sapling_vk: Option<(
+        &sapling::circuit::SpendVerifyingKey,
+        &sapling::circuit::OutputVerifyingKey,
+    )>,
+    #[cfg(feature = "orchard")] orchard_vk: Option<&orchard::circuit::VerifyingKey>,
+    tx_limits: Option<TxLimits>,
+) -> Result<TxId, ExtractErrT<DbT, N>>
+where
+    DbT: WalletWrite + WalletCommitmentTrees,
+    <DbT as WalletRead>::AccountId: serde::de::DeserializeOwned,
+{
     let tip = wallet_db
         .chain_height()
         .map_err(Error::DataSource)?
         .ok_or(Error::ScanRequired)?;
     let pczt = acceptance::accept_pczt_on_branch(params, tip, info, pczt)?;
-    finalize_and_store_outgoing_pczt(wallet_db, pczt, sapling_vk, orchard_vk)
+    finalize_and_store_outgoing_pczt(
+        wallet_db,
+        pczt,
+        sapling_vk,
+        #[cfg(feature = "orchard")]
+        orchard_vk,
+        tx_limits,
+    )
 }
 
 /// Finalizes, extracts and stores a PCZT already accepted for sending; see
