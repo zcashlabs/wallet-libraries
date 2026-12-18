@@ -372,18 +372,17 @@ impl Range {
     /// each match, where `index` is the receiver's position in `receivers`. A match may be
     /// false; an absent match is not, given complete indexing by the service.
     pub fn matches(&self, genesis: &Hash, receivers: &[ReceiverBytes]) -> Vec<(u32, usize)> {
+        if receivers.is_empty() || self.sets.is_empty() {
+            return Vec::new();
+        }
+        let mut hashes = vec![0u64; receivers.len()];
         let mut hits = Vec::new();
         for set in &self.sets {
-            let found = set
-                .filter
-                .matches(&height_salt(genesis, set.height), receivers);
-            hits.extend(
-                found
-                    .into_iter()
-                    .enumerate()
-                    .filter(|(_, hit)| *hit)
-                    .map(|(index, _)| (set.height, index)),
-            );
+            let salt = height_salt(genesis, set.height);
+            set.filter
+                .match_indices_with_scratch(&salt, receivers, &mut hashes, |index| {
+                    hits.push((set.height, index));
+                });
         }
         hits
     }

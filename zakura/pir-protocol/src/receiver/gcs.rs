@@ -1,7 +1,7 @@
 //! Validated GCS values shared by Receiver hint formats.
 use super::{Error, Hash, ReceiverBytes};
 use sha2::{Digest, Sha256};
-use std::ops::ControlFlow;
+use std::{collections::BTreeSet, ops::ControlFlow};
 use zakura_filters::{BitStreamReader, GcsFilterWriter, read_compact_size};
 
 /// The SipHash keys of a set coded under caller-supplied `key`. Block filters derive it
@@ -28,35 +28,46 @@ pub struct Filter {
 }
 
 impl Filter {
-    /// Encodes receivers with the caller-selected fixed protocol parameters.
-    pub(crate) fn build_with<'a>(
+    /// Encodes sorted, unique receivers with the caller-selected fixed protocol parameters.
+    pub(crate) fn build_with(
         key: &Hash,
-        receivers: impl IntoIterator<Item = &'a ReceiverBytes>,
+        receivers: &BTreeSet<ReceiverBytes>,
         p: u8,
         m: u64,
     ) -> Self {
         let (k0, k1) = keys(key);
         let mut bytes = Vec::new();
-        let mut writer = GcsFilterWriter::new(&mut bytes, k0, k1, m, p);
-        for receiver in receivers {
-            writer.add_element(receiver);
-        }
-        writer.finish().expect("in-memory filter");
+        GcsFilterWriter::write_sorted_unique_fixed(
+            &mut bytes,
+            k0,
+            k1,
+            m,
+            p,
+            receivers.len(),
+            receivers,
+        )
+        .expect("in-memory filter");
         Self::decode_with(&bytes, p, m).expect("filter the writer encoded")
     }
 
-    /// Which of `receivers` may be in the set, in the same order.
-    pub fn matches(&self, key: &Hash, receivers: &[ReceiverBytes]) -> Vec<bool> {
-        let keys = keys(key);
-        let count = self.values.len() as u64;
-        receivers
-            .iter()
-            .map(|r| {
-                self.values
-                    .binary_search(&value(keys, count, self.m, r))
-                    .is_ok()
-            })
-            .collect()
+    /// Tests every receiver against this filter using a caller-owned scratch
+    /// buffer for the hashed values, calling `on_hit(index)` for each match.
+    pub(crate) fn match_indices_with_scratch(
+        &self,
+        key: &Hash,
+        receivers: &[ReceiverBytes],
+        hashes: &mut [u64],
+        mut on_hit: impl FnMut(usize),
+    ) {
+        debug_assert_eq!(hashes.len(), receivers.len());
+        let (k0, k1) = keys(key);
+        let range = self.values.len() as u64 * self.m;
+        zakura_filters::hash_fixed_to_range_into(k0, k1, range, receivers, hashes);
+        for (index, &hash) in hashes.iter().enumerate() {
+            if self.values.binary_search(&hash).is_ok() {
+                on_hit(index);
+            }
+        }
     }
 
     /// Whether the set holds no values.
@@ -157,6 +168,7 @@ fn walk(
 }
 
 /// The value `receiver` hashes to in a set of `count` values keyed by `keys`.
+#[cfg(test)]
 pub(crate) fn value(keys: (u64, u64), count: u64, m: u64, receiver: &ReceiverBytes) -> u64 {
     zakura_filters::hash_to_range(keys.0, keys.1, count * m, receiver)
 }

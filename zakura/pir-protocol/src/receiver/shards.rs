@@ -74,11 +74,16 @@ impl ShardFilter {
         }
         let (k0, k1) = gcs::keys(&salt(&genesis, &coverage));
         let mut set = Vec::new();
-        let mut writer = GcsFilterWriter::new(&mut set, k0, k1, M, P);
-        for receiver in &distinct {
-            writer.add_element(receiver);
-        }
-        writer.finish().expect("in-memory filter");
+        GcsFilterWriter::write_sorted_unique_fixed(
+            &mut set,
+            k0,
+            k1,
+            M,
+            P,
+            distinct.len(),
+            &distinct,
+        )
+        .expect("in-memory filter");
         let mut bytes = MAGIC.to_vec();
         bytes.extend(genesis);
         bytes.extend(history_revision.to_le_bytes());
@@ -179,12 +184,13 @@ impl ShardFilter {
 
     /// [`Self::matches`], with how many set values it decoded.
     fn matches_visiting(&self, receivers: &[ReceiverBytes]) -> (Vec<bool>, u64) {
-        let keys = gcs::keys(&salt(&self.genesis, &self.coverage));
-        let mut wanted: Vec<(u64, usize)> = receivers
-            .iter()
-            .enumerate()
-            .map(|(i, r)| (gcs::value(keys, self.count, M, r), i))
-            .collect();
+        let (k0, k1) = gcs::keys(&salt(&self.genesis, &self.coverage));
+        let mut wanted: Vec<(u64, usize)> =
+            zakura_filters::hash_fixed_to_range(k0, k1, self.count * M, receivers)
+                .into_iter()
+                .enumerate()
+                .map(|(i, h)| (h, i))
+                .collect();
         wanted.sort_unstable();
         let mut found = vec![false; receivers.len()];
         let mut next = 0;
