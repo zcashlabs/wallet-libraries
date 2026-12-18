@@ -4903,6 +4903,7 @@ dependencies = [
  "zakura-pir-protocol",
  "zakura-pir-publisher",
  "zakura-pir-server-core",
+ "zakura-simd",
 ]
 
 [[package]]
