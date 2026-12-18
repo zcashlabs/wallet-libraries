@@ -1,8 +1,7 @@
 //! The receiver evaluator: P8 directory and companion tables, each prepared on its
 //! own. HTTP admission and concurrency limits belong to the service.
 use super::*;
-use crate::native::{NativePreprocessed, P8, ProfileQueryExt as _, Q};
-use rayon::prelude::*;
+use crate::native::{NativePreprocessed, P8, ProfileQueryExt as _, Q, scan_u8_columns};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use zakura_pir_protocol::receiver::{
@@ -11,6 +10,7 @@ use zakura_pir_protocol::receiver::{
     session::{Error, HEADER_BYTES},
 };
 use zakura_pir_server_core::native::{ProfilePublicationExt as _, hint, preprocess};
+use zakura_simd::{Operation, Simd};
 
 /// One table's rows prepared for P8 evaluation.
 struct Prepared {
@@ -89,19 +89,12 @@ impl Database {
         let mut values = Vec::new();
         values.try_reserve_exact(len).map_err(|_| Error::Pir)?;
         values.resize(len, 0);
-        // Transpose short row tiles so each destination write is contiguous,
-        // without repeatedly scanning the entire input at a row-sized stride.
-        const TILE_ROWS: usize = 32;
-        for (tile, input) in data.chunks(TILE_ROWS * ROW_BYTES).enumerate() {
-            let start = tile * TILE_ROWS;
-            let count = input.len() / ROW_BYTES;
-            for col in 0..COLS {
-                let output = &mut values[col * rows + start..][..count];
-                for (value, row) in output.iter_mut().zip(input.as_chunks::<ROW_BYTES>().0) {
-                    *value = row[col];
-                }
-            }
-        }
+        zakura_simd::dispatch(TransposeBytes {
+            rows,
+            cols: COLS,
+            input: data,
+            output: &mut values,
+        });
         Ok(Self { rows, values })
     }
 
@@ -112,15 +105,109 @@ impl Database {
             return Err(Error::Pir);
         }
         // Wrapping products and sums preserve the low bits modulo Q.
-        Ok(self
-            .values
-            .par_chunks_exact(self.rows)
-            .map(|column| {
-                column.iter().zip(query).fold(0u64, |sum, (&a, &b)| {
-                    sum.wrapping_add(u64::from(a).wrapping_mul(b))
-                }) & (Q - 1)
-            })
-            .collect())
+        Ok(scan_u8_columns(&self.values, self.rows, query))
+    }
+}
+
+struct TransposeBytes<'a> {
+    rows: usize,
+    cols: usize,
+    input: &'a [u8],
+    output: &'a mut [u8],
+}
+
+impl<S: Simd> Operation<S> for TransposeBytes<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn portable(self, simd: S) {
+        transpose_bytes_simd(simd, self.rows, self.cols, self.input, self.output);
+    }
+}
+
+#[inline(always)]
+fn transpose_bytes_simd<S: Simd>(
+    simd: S,
+    rows: usize,
+    cols: usize,
+    input: &[u8],
+    output: &mut [u8],
+) {
+    if rows == 0 || cols == 0 {
+        return;
+    }
+    let width = S::U8_LANES;
+    let u64_lanes = S::U64_LANES;
+    let main_rows = (rows / 8) * 8;
+    let main_cols = (cols / width) * width;
+
+    // Transpose 8-row × `U8_LANES`-col tiles in 3 stages of `u8_zip_lo`/`u8_zip_hi`
+    // (bit-reversed row pairing so the final stage emits contiguous 8-byte column
+    // runs in every `u64` lane).
+    let mut words = [0u64; 8];
+    for row in (0..main_rows).step_by(8) {
+        for col in (0..main_cols).step_by(width) {
+            let r0 = simd.u8_load(&input[row * cols + col..]);
+            let r1 = simd.u8_load(&input[(row + 1) * cols + col..]);
+            let r2 = simd.u8_load(&input[(row + 2) * cols + col..]);
+            let r3 = simd.u8_load(&input[(row + 3) * cols + col..]);
+            let r4 = simd.u8_load(&input[(row + 4) * cols + col..]);
+            let r5 = simd.u8_load(&input[(row + 5) * cols + col..]);
+            let r6 = simd.u8_load(&input[(row + 6) * cols + col..]);
+            let r7 = simd.u8_load(&input[(row + 7) * cols + col..]);
+
+            let a0 = simd.u8_zip_lo(r0, r4);
+            let a1 = simd.u8_zip_hi(r0, r4);
+            let a2 = simd.u8_zip_lo(r1, r5);
+            let a3 = simd.u8_zip_hi(r1, r5);
+            let a4 = simd.u8_zip_lo(r2, r6);
+            let a5 = simd.u8_zip_hi(r2, r6);
+            let a6 = simd.u8_zip_lo(r3, r7);
+            let a7 = simd.u8_zip_hi(r3, r7);
+
+            let b0 = simd.u8_zip_lo(a0, a4);
+            let b1 = simd.u8_zip_hi(a0, a4);
+            let b2 = simd.u8_zip_lo(a1, a5);
+            let b3 = simd.u8_zip_hi(a1, a5);
+            let b4 = simd.u8_zip_lo(a2, a6);
+            let b5 = simd.u8_zip_hi(a2, a6);
+            let b6 = simd.u8_zip_lo(a3, a7);
+            let b7 = simd.u8_zip_hi(a3, a7);
+
+            let cols_packed = [
+                simd.u8_zip_lo(b0, b4),
+                simd.u8_zip_hi(b0, b4),
+                simd.u8_zip_lo(b1, b5),
+                simd.u8_zip_hi(b1, b5),
+                simd.u8_zip_lo(b2, b6),
+                simd.u8_zip_hi(b2, b6),
+                simd.u8_zip_lo(b3, b7),
+                simd.u8_zip_hi(b3, b7),
+            ];
+            for (j, vec) in cols_packed.into_iter().enumerate() {
+                simd.u64_store(simd.u8_to_u64(vec), &mut words[..u64_lanes]);
+                let base_col = col + j * u64_lanes;
+                for (k, &word) in words[..u64_lanes].iter().enumerate() {
+                    output[(base_col + k) * rows + row..][..8].copy_from_slice(&word.to_le_bytes());
+                }
+            }
+        }
+        for col in main_cols..cols {
+            let dst = &mut output[col * rows + row..][..8];
+            for (i, slot) in dst.iter_mut().enumerate() {
+                *slot = input[(row + i) * cols + col];
+            }
+        }
+    }
+
+    if main_rows < rows {
+        let count = rows - main_rows;
+        for col in 0..cols {
+            let dst = &mut output[col * rows + main_rows..][..count];
+            for (i, slot) in dst.iter_mut().enumerate() {
+                *slot = input[(main_rows + i) * cols + col];
+            }
+        }
     }
 }
 
@@ -194,3 +281,52 @@ impl<M: Table> Server<M> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod simd_tests {
+    use super::*;
+
+    #[derive(Clone, Copy)]
+    struct TransposeBytesVec<'a> {
+        rows: usize,
+        cols: usize,
+        input: &'a [u8],
+    }
+
+    impl<S: Simd> Operation<S> for TransposeBytesVec<'_> {
+        type Output = Vec<u8>;
+
+        #[inline(always)]
+        fn portable(self, simd: S) -> Vec<u8> {
+            let mut out = vec![0u8; self.input.len()];
+            transpose_bytes_simd(simd, self.rows, self.cols, self.input, &mut out);
+            out
+        }
+    }
+
+    #[test]
+    fn transpose_bytes_matches_scalar_across_all_backends() {
+        for rows in [0, 1, 7, 8, 9, 15, 16, 17, 35, 64] {
+            for cols in [0, 1, 7, 8, 15, 16, 31, 32, 63, 64, 65, 131] {
+                let input: Vec<u8> = (0..rows * cols)
+                    .map(|i| (i as u8).wrapping_mul(173).wrapping_add(29))
+                    .collect();
+                let mut expected = vec![0u8; input.len()];
+                for row in 0..rows {
+                    for col in 0..cols {
+                        expected[col * rows + row] = input[row * cols + col];
+                    }
+                }
+                let actual = zakura_simd::check_dispatch(TransposeBytesVec {
+                    rows,
+                    cols,
+                    input: &input,
+                });
+                assert_eq!(
+                    actual, expected,
+                    "transpose_bytes mismatch for rows={rows}, cols={cols}"
+                );
+            }
+        }
+    }
+}
