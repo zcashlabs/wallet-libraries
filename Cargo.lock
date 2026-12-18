@@ -4527,6 +4527,7 @@ name = "zakura-filters"
 version = "0.0.1-rc2"
 dependencies = [
  "siphasher",
+ "zakura-simd",
 ]
 
 [[package]]
@@ -5121,6 +5122,11 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror 2.0.21",
 ]
+
+[[package]]
+name = "zakura-simd"
+version = "0.1.0"
+source = "git+https://github.com/zcashlabs/common.git?rev=e7ed07e4b7dc991eec31982e3ea28d9cd185f36f#e7ed07e4b7dc991eec31982e3ea28d9cd185f36f"
 
 [[package]]
 name = "zakura-sinsemilla"

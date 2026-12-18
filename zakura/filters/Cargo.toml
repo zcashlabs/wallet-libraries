@@ -10,3 +10,4 @@ readme = "README.md"
 
 [dependencies]
 siphasher = "1"
+zakura-simd = { workspace = true, features = ["std"] }
