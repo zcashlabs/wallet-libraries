@@ -335,6 +335,8 @@ pub const fn accepted_query_shape(
     P16.accepted_query_shape(rows, query_rows, len)
 }
 
+use zakura_simd::{Operation, Simd};
+
 pub fn round(x: u64, bits: usize) -> u64 {
     (((x as u128 * (1u128 << bits) + (Q / 2) as u128) / Q as u128) as u64) & ((1 << bits) - 1)
 }
@@ -350,6 +352,337 @@ pub fn round_dithered(x: u64, bits: usize, coin: u64) -> u64 {
     ((x >> shift) + up) & ((1 << bits) - 1)
 }
 
+#[inline(always)]
+fn u64_shr_runtime<S: Simd>(simd: S, mut v: S::U64, shift: u32) -> S::U64 {
+    if (shift & 32) != 0 {
+        v = simd.u64_shr::<32>(v);
+    }
+    if (shift & 16) != 0 {
+        v = simd.u64_shr::<16>(v);
+    }
+    if (shift & 8) != 0 {
+        v = simd.u64_shr::<8>(v);
+    }
+    if (shift & 4) != 0 {
+        v = simd.u64_shr::<4>(v);
+    }
+    if (shift & 2) != 0 {
+        v = simd.u64_shr::<2>(v);
+    }
+    if (shift & 1) != 0 {
+        v = simd.u64_shr::<1>(v);
+    }
+    v
+}
+
+#[inline(always)]
+fn round_into_const_shift<S: Simd, const SHIFT: u32>(simd: S, values: &[u64], out: &mut [u64]) {
+    let bits = Q_BITS - SHIFT as usize;
+    let half = simd.u64_splat(1u64 << (SHIFT - 1));
+    let mask = simd.u64_splat((1u64 << bits) - 1);
+    let lanes = S::U64_LANES;
+    let mut src_chunks = values.chunks_exact(lanes);
+    let mut dst_chunks = out.chunks_exact_mut(lanes);
+    for (src, dst) in (&mut src_chunks).zip(&mut dst_chunks) {
+        let v = simd.u64_load(src);
+        let rounded = simd.u64_and(simd.u64_shr::<SHIFT>(simd.u64_add(v, half)), mask);
+        simd.u64_store(rounded, dst);
+    }
+    for (&x, dst) in src_chunks
+        .remainder()
+        .iter()
+        .zip(dst_chunks.into_remainder())
+    {
+        *dst = round(x, bits);
+    }
+}
+
+#[inline(always)]
+fn round_into_simd<S: Simd>(simd: S, values: &[u64], bits: usize, out: &mut [u64]) {
+    assert_eq!(
+        values.len(),
+        out.len(),
+        "round_into output length must match input"
+    );
+    assert!(
+        bits <= Q_BITS,
+        "round bits {bits} exceeds Q_BITS ({Q_BITS})"
+    );
+    if bits == 0 {
+        out.fill(0);
+        return;
+    }
+    if bits == Q_BITS {
+        let mask = simd.u64_splat(Q - 1);
+        let lanes = S::U64_LANES;
+        let mut src_chunks = values.chunks_exact(lanes);
+        let mut dst_chunks = out.chunks_exact_mut(lanes);
+        for (src, dst) in (&mut src_chunks).zip(&mut dst_chunks) {
+            let v = simd.u64_load(src);
+            simd.u64_store(simd.u64_and(v, mask), dst);
+        }
+        for (&x, dst) in src_chunks
+            .remainder()
+            .iter()
+            .zip(dst_chunks.into_remainder())
+        {
+            *dst = x & (Q - 1);
+        }
+        return;
+    }
+
+    let shift = Q_BITS - bits;
+    match shift {
+        5 => round_into_const_shift::<S, 5>(simd, values, out),
+        10 => round_into_const_shift::<S, 10>(simd, values, out),
+        25 => round_into_const_shift::<S, 25>(simd, values, out),
+        26 => round_into_const_shift::<S, 26>(simd, values, out),
+        32 => round_into_const_shift::<S, 32>(simd, values, out),
+        44 => round_into_const_shift::<S, 44>(simd, values, out),
+        _ => {
+            // `shift` is in `1..Q_BITS`, so it fits in `u32`.
+            let shift_u32 = shift as u32;
+            let half = simd.u64_splat(1u64 << (shift - 1));
+            let mask = simd.u64_splat((1u64 << bits) - 1);
+            let lanes = S::U64_LANES;
+            let mut src_chunks = values.chunks_exact(lanes);
+            let mut dst_chunks = out.chunks_exact_mut(lanes);
+            for (src, dst) in (&mut src_chunks).zip(&mut dst_chunks) {
+                let v = simd.u64_load(src);
+                let shifted = u64_shr_runtime(simd, simd.u64_add(v, half), shift_u32);
+                simd.u64_store(simd.u64_and(shifted, mask), dst);
+            }
+            for (&x, dst) in src_chunks
+                .remainder()
+                .iter()
+                .zip(dst_chunks.into_remainder())
+            {
+                *dst = round(x, bits);
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn round_dithered_into_const_shift<S: Simd, const SHIFT: u32>(
+    simd: S,
+    values: &[u64],
+    coins: &[u64],
+    out: &mut [u64],
+) {
+    let bits = Q_BITS - SHIFT as usize;
+    let low_mask = simd.u64_splat((1u64 << SHIFT) - 1);
+    let out_mask = simd.u64_splat((1u64 << bits) - 1);
+    let zero = simd.u64_splat(0);
+    let one = simd.u64_splat(1);
+    let lanes = S::U64_LANES;
+    let mut src_chunks = values.chunks_exact(lanes);
+    let mut coin_chunks = coins.chunks_exact(lanes);
+    let mut dst_chunks = out.chunks_exact_mut(lanes);
+    for ((src, coin), dst) in (&mut src_chunks).zip(&mut coin_chunks).zip(&mut dst_chunks) {
+        let x = simd.u64_load(src);
+        let c = simd.u64_load(coin);
+        let lt = simd.u64_lt(simd.u64_and(c, low_mask), simd.u64_and(x, low_mask));
+        let up = simd.u64_select(lt, one, zero);
+        let shifted = simd.u64_shr::<SHIFT>(x);
+        let rounded = simd.u64_and(simd.u64_add(shifted, up), out_mask);
+        simd.u64_store(rounded, dst);
+    }
+    for ((&x, &c), dst) in src_chunks
+        .remainder()
+        .iter()
+        .zip(coin_chunks.remainder())
+        .zip(dst_chunks.into_remainder())
+    {
+        *dst = round_dithered(x, bits, c);
+    }
+}
+
+#[inline(always)]
+fn round_dithered_into_simd<S: Simd>(
+    simd: S,
+    values: &[u64],
+    coins: &[u64],
+    bits: usize,
+    out: &mut [u64],
+) {
+    assert_eq!(
+        values.len(),
+        coins.len(),
+        "round_dithered_into coins length must match input"
+    );
+    assert_eq!(
+        values.len(),
+        out.len(),
+        "round_dithered_into output length must match input"
+    );
+    assert!(
+        bits <= Q_BITS,
+        "round_dithered bits {bits} exceeds Q_BITS ({Q_BITS})"
+    );
+    if bits == 0 {
+        out.fill(0);
+        return;
+    }
+    if bits == Q_BITS {
+        let mask = simd.u64_splat(Q - 1);
+        let lanes = S::U64_LANES;
+        let mut src_chunks = values.chunks_exact(lanes);
+        let mut dst_chunks = out.chunks_exact_mut(lanes);
+        for (src, dst) in (&mut src_chunks).zip(&mut dst_chunks) {
+            let v = simd.u64_load(src);
+            simd.u64_store(simd.u64_and(v, mask), dst);
+        }
+        for (&x, dst) in src_chunks
+            .remainder()
+            .iter()
+            .zip(dst_chunks.into_remainder())
+        {
+            *dst = x & (Q - 1);
+        }
+        return;
+    }
+
+    let shift = Q_BITS - bits;
+    match shift {
+        5 => round_dithered_into_const_shift::<S, 5>(simd, values, coins, out),
+        10 => round_dithered_into_const_shift::<S, 10>(simd, values, coins, out),
+        25 => round_dithered_into_const_shift::<S, 25>(simd, values, coins, out),
+        26 => round_dithered_into_const_shift::<S, 26>(simd, values, coins, out),
+        32 => round_dithered_into_const_shift::<S, 32>(simd, values, coins, out),
+        44 => round_dithered_into_const_shift::<S, 44>(simd, values, coins, out),
+        _ => {
+            // `shift` is in `1..Q_BITS`, so it fits in `u32`.
+            let shift_u32 = shift as u32;
+            let low_mask = simd.u64_splat((1u64 << shift) - 1);
+            let out_mask = simd.u64_splat((1u64 << bits) - 1);
+            let zero = simd.u64_splat(0);
+            let one = simd.u64_splat(1);
+            let lanes = S::U64_LANES;
+            let mut src_chunks = values.chunks_exact(lanes);
+            let mut coin_chunks = coins.chunks_exact(lanes);
+            let mut dst_chunks = out.chunks_exact_mut(lanes);
+            for ((src, coin), dst) in (&mut src_chunks).zip(&mut coin_chunks).zip(&mut dst_chunks) {
+                let x = simd.u64_load(src);
+                let c = simd.u64_load(coin);
+                let lt = simd.u64_lt(simd.u64_and(c, low_mask), simd.u64_and(x, low_mask));
+                let up = simd.u64_select(lt, one, zero);
+                let shifted = u64_shr_runtime(simd, x, shift_u32);
+                let rounded = simd.u64_and(simd.u64_add(shifted, up), out_mask);
+                simd.u64_store(rounded, dst);
+            }
+            for ((&x, &c), dst) in src_chunks
+                .remainder()
+                .iter()
+                .zip(coin_chunks.remainder())
+                .zip(dst_chunks.into_remainder())
+            {
+                *dst = round_dithered(x, bits, c);
+            }
+        }
+    }
+}
+
+struct RoundIntoOp<'a> {
+    values: &'a [u64],
+    bits: usize,
+    out: &'a mut [u64],
+}
+
+impl<S: Simd> Operation<S> for RoundIntoOp<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn portable(self, simd: S) {
+        round_into_simd(simd, self.values, self.bits, self.out);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RoundSliceOp<'a> {
+    values: &'a [u64],
+    bits: usize,
+}
+
+impl<S: Simd> Operation<S> for RoundSliceOp<'_> {
+    type Output = Vec<u64>;
+
+    #[inline(always)]
+    fn portable(self, simd: S) -> Vec<u64> {
+        let mut out = vec![0u64; self.values.len()];
+        round_into_simd(simd, self.values, self.bits, &mut out);
+        out
+    }
+}
+
+struct RoundDitheredIntoOp<'a> {
+    values: &'a [u64],
+    coins: &'a [u64],
+    bits: usize,
+    out: &'a mut [u64],
+}
+
+impl<S: Simd> Operation<S> for RoundDitheredIntoOp<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn portable(self, simd: S) {
+        round_dithered_into_simd(simd, self.values, self.coins, self.bits, self.out);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RoundDitheredSliceOp<'a> {
+    values: &'a [u64],
+    coins: &'a [u64],
+    bits: usize,
+}
+
+impl<S: Simd> Operation<S> for RoundDitheredSliceOp<'_> {
+    type Output = Vec<u64>;
+
+    #[inline(always)]
+    fn portable(self, simd: S) -> Vec<u64> {
+        let mut out = vec![0u64; self.values.len()];
+        round_dithered_into_simd(simd, self.values, self.coins, self.bits, &mut out);
+        out
+    }
+}
+
+/// Vectorized nearest rounding of every element in `values` from `Q` to `bits`,
+/// writing results into `out`.
+pub fn round_into(values: &[u64], bits: usize, out: &mut [u64]) {
+    zakura_simd::dispatch(RoundIntoOp { values, bits, out });
+}
+
+/// Vectorized nearest rounding of every element in `values` from `Q` to `bits`.
+#[must_use]
+pub fn round_slice(values: &[u64], bits: usize) -> Vec<u64> {
+    zakura_simd::dispatch(RoundSliceOp { values, bits })
+}
+
+/// Vectorized unbiased randomized rounding of every element in `values` from `Q`
+/// to `bits` using corresponding uniform `coins`, writing results into `out`.
+pub fn round_dithered_into(values: &[u64], coins: &[u64], bits: usize, out: &mut [u64]) {
+    zakura_simd::dispatch(RoundDitheredIntoOp {
+        values,
+        coins,
+        bits,
+        out,
+    });
+}
+
+/// Vectorized unbiased randomized rounding of every element in `values` from `Q`
+/// to `bits` using corresponding uniform `coins`.
+#[must_use]
+pub fn round_dithered_slice(values: &[u64], coins: &[u64], bits: usize) -> Vec<u64> {
+    zakura_simd::dispatch(RoundDitheredSliceOp {
+        values,
+        coins,
+        bits,
+    })
+}
+
 /// Upper bound on one block's `reinspiring::prepared_native` encoding: block id,
 /// both masks, a width word and the compiled matrix at eight-byte words.
 pub const PREPARED_BLOCK_MAX_BYTES: u64 = P16.prepared_block_max_bytes();
@@ -357,3 +690,142 @@ pub const PREPARED_BLOCK_MAX_BYTES: u64 = P16.prepared_block_max_bytes();
 pub const PREPARED_BLOCK_MIN_BYTES: u64 = P16.prepared_block_min_bytes();
 /// The encoding's magic and block count.
 pub const PREPARED_HEADER_BYTES: u64 = 16;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_slice_matches_scalar_across_all_backends() {
+        let bits_cases = [
+            0,
+            1,
+            7,
+            P8.response_bits,
+            13,
+            RESPONSE_BITS,
+            P8.dithered_bits,
+            MASK_BITS,
+            31,
+            DITHERED_QUERY_BITS,
+            QUERY_BITS,
+            53,
+            Q_BITS,
+        ];
+        for bits in bits_cases {
+            let shift = Q_BITS - bits;
+            let half = if shift > 0 { 1u64 << (shift - 1) } else { 0 };
+            for len in [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 33] {
+                let mut values: Vec<u64> = (0..len)
+                    .map(|i| {
+                        ((i as u64)
+                            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                            .wrapping_add(0x1234_5678_9ABC_DEF0))
+                            & (Q - 1)
+                    })
+                    .collect();
+                let edges = [
+                    0,
+                    1,
+                    half.saturating_sub(1),
+                    half,
+                    half.saturating_add(1),
+                    Q / 2,
+                    Q - 1,
+                ];
+                for (slot, &edge) in values.iter_mut().zip(&edges) {
+                    *slot = edge & (Q - 1);
+                }
+
+                let expected: Vec<u64> = values.iter().map(|&x| round(x, bits)).collect();
+                let actual = zakura_simd::check_dispatch(RoundSliceOp {
+                    values: &values,
+                    bits,
+                });
+                assert_eq!(
+                    actual, expected,
+                    "round_slice mismatch for bits={bits}, len={len}"
+                );
+                assert_eq!(round_slice(&values, bits), expected);
+
+                let mut buf = vec![u64::MAX; len];
+                round_into(&values, bits, &mut buf);
+                assert_eq!(buf, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn round_dithered_slice_matches_scalar_across_all_backends() {
+        let bits_cases = [
+            0,
+            1,
+            7,
+            P8.response_bits,
+            13,
+            RESPONSE_BITS,
+            P8.dithered_bits,
+            MASK_BITS,
+            31,
+            DITHERED_QUERY_BITS,
+            QUERY_BITS,
+            53,
+            Q_BITS,
+        ];
+        for bits in bits_cases {
+            let shift = Q_BITS - bits;
+            let low = if shift > 0 { (1u64 << shift) - 1 } else { 0 };
+            for len in [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 33] {
+                let mut values: Vec<u64> = (0..len)
+                    .map(|i| {
+                        ((i as u64)
+                            .wrapping_mul(0xBF58_476D_1CE4_E5B9)
+                            .wrapping_add(0x243F_6A88_85A3_08D3))
+                            & (Q - 1)
+                    })
+                    .collect();
+                let mut coins: Vec<u64> = (0..len)
+                    .map(|i| {
+                        (i as u64)
+                            .wrapping_mul(0x94D0_49BB_1331_11EB)
+                            .wrapping_add(0x1319_8A2E_0370_7344)
+                    })
+                    .collect();
+                // Cover coin < dropped, coin == dropped, coin > dropped, and wraparound at Q - 1.
+                let edge_pairs = [
+                    (0, 0),
+                    (0, u64::MAX),
+                    (low, low),
+                    (low, low.saturating_sub(1)),
+                    (Q - 1, 0),
+                    (Q - 1, u64::MAX),
+                ];
+                for ((v, c), &(ev, ec)) in values.iter_mut().zip(coins.iter_mut()).zip(&edge_pairs)
+                {
+                    *v = ev & (Q - 1);
+                    *c = ec;
+                }
+
+                let expected: Vec<u64> = values
+                    .iter()
+                    .zip(&coins)
+                    .map(|(&x, &c)| round_dithered(x, bits, c))
+                    .collect();
+                let actual = zakura_simd::check_dispatch(RoundDitheredSliceOp {
+                    values: &values,
+                    coins: &coins,
+                    bits,
+                });
+                assert_eq!(
+                    actual, expected,
+                    "round_dithered_slice mismatch for bits={bits}, len={len}"
+                );
+                assert_eq!(round_dithered_slice(&values, &coins, bits), expected);
+
+                let mut buf = vec![u64::MAX; len];
+                round_dithered_into(&values, &coins, bits, &mut buf);
+                assert_eq!(buf, expected);
+            }
+        }
+    }
+}

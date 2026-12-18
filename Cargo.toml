@@ -230,6 +230,7 @@ zakura-transparent-pin = { package = "zakura-transparent", version = "7.0.1-rc.3
 zakura-equihash-pin = { package = "zakura-equihash", version = "7.0.1-rc.3", default-features = false }
 zakura-zip321-pin = { package = "zakura-zip321", version = "7.0.1-rc.3", default-features = false }
 zakura-proofs-pin = { package = "zakura-proofs", version = "7.0.1-rc.3", default-features = false }
+zakura-simd = { path = "../common/crates/simd", version = "0.1.0", default-features = false }
 
 [workspace.metadata.release]
 consolidate-commits = false

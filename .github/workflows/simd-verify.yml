@@ -1,0 +1,252 @@
+name: SIMD multi-arch verification (wallet-libraries)
+
+on:
+  push:
+    branches:
+      - "agent/zakura-simd**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wallet-simd-verify-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  wallet-x86-v3-native:
+    name: wallet-libraries x86_64 native (AVX2 / AVX-512)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: wallet-libraries
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: zcashlabs/common
+          ref: agent/zakura-simd-ci-verify
+          path: common
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+      - name: Inspect runner CPU features
+        run: lscpu | grep -E "Model name|Flags" || true
+      - name: Test migrated wallet-libraries crates on native x86_64
+        working-directory: wallet-libraries
+        run: |
+          cargo test -p zakura-filters --all-features
+          cargo test -p zakura-pir-server-core --all-features
+          cargo test -p zakura-pir-query-server --all-features
+          cargo test -p zakura-pir-protocol --all-features
+
+  wallet-x86-v4c-qemu:
+    name: wallet-libraries x86_64 AVX-512IFMA (QEMU max)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: wallet-libraries
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: zcashlabs/common
+          ref: agent/zakura-simd-ci-verify
+          path: common
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+      - name: Install qemu-user
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-user
+      - name: Test migrated wallet-libraries crates under QEMU AVX-512IFMA
+        working-directory: wallet-libraries
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: qemu-x86_64 -cpu max
+        run: |
+          cargo test --target x86_64-unknown-linux-gnu -p zakura-filters --all-features
+          cargo test --target x86_64-unknown-linux-gnu -p zakura-pir-server-core --all-features
+          cargo test --target x86_64-unknown-linux-gnu -p zakura-pir-query-server --all-features
+          cargo test --target x86_64-unknown-linux-gnu -p zakura-pir-protocol --features native,receiver,transparent
+
+  wallet-armv9-sve2-qemu:
+    name: wallet-libraries aarch64 Armv9 (QEMU max)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: wallet-libraries
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: zcashlabs/common
+          ref: agent/zakura-simd-ci-verify
+          path: common
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        with:
+          targets: aarch64-unknown-linux-gnu
+      - name: Install aarch64 cross-linker and qemu-user
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu qemu-user
+      - name: Test migrated wallet-libraries crates under QEMU Armv9
+        working-directory: wallet-libraries
+        env:
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER: qemu-aarch64 -cpu max -L /usr/aarch64-linux-gnu
+        run: |
+          cargo test --target aarch64-unknown-linux-gnu -p zakura-filters --all-features
+          cargo test --target aarch64-unknown-linux-gnu -p zakura-pir-server-core --all-features
+          cargo test --target aarch64-unknown-linux-gnu -p zakura-pir-query-server --features receiver,testing,transparent
+          cargo test --target aarch64-unknown-linux-gnu -p zakura-pir-protocol --features native,receiver,transparent
+
+  wallet-x86-benchmarks:
+    name: wallet-libraries x86_64 before-vs-after benchmarks
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          path: wallet-libraries
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: zcashlabs/common
+          ref: agent/zakura-simd-ci-verify
+          path: common
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+      - name: Run before-vs-after x86_64 benchmarks
+        run: |
+          lscpu | grep -E "Model name|Flags" || true
+          BASE_SHA="$(git -C wallet-libraries rev-parse HEAD~1)"
+          git -C wallet-libraries worktree add --detach "$PWD/base-wallet" "$BASE_SHA"
+
+          mkdir -p bench-src bench-base bench-simd
+          cat > bench-src/main.rs << 'EOF'
+          use std::hint::black_box;
+          use std::time::Instant;
+          use zakura_filters::GcsFilterWriter;
+          use zakura_pir_protocol::native::{self, D, bits};
+          use zakura_pir_query_server::native::test_server;
+
+          fn bench(name: &str, iters: usize, mut f: impl FnMut() -> u64) {
+              let mut acc = 0u64;
+              for _ in 0..3 { acc ^= black_box(f()); }
+              let mut times_us = Vec::with_capacity(iters);
+              for _ in 0..iters {
+                  let t0 = Instant::now();
+                  acc ^= black_box(f());
+                  times_us.push(t0.elapsed().as_secs_f64() * 1e6);
+              }
+              times_us.sort_by(|a, b| a.total_cmp(b));
+              println!("{name:44} median={:10.2} us  min={:10.2} us  chk={acc:016x}",
+                  times_us[times_us.len() / 2], times_us[0]);
+          }
+
+          fn main() {
+              let mut elems: Vec<[u8; 32]> = (0..16_384u32).map(|i| {
+                  let mut b = [0u8; 32];
+                  b[0..4].copy_from_slice(&i.wrapping_mul(0x9e37_79b9).to_be_bytes());
+                  b[4..8].copy_from_slice(&i.to_le_bytes());
+                  b[31] = (i & 0xff) as u8;
+                  b
+              }).collect();
+              elems.sort();
+              elems.dedup();
+              bench("filters/gcs_write_sorted_32x16384", 15, || {
+                  let mut out = Vec::with_capacity(elems.len() * 4);
+                  let n = GcsFilterWriter::write_sorted_unique(
+                      &mut out, 0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210,
+                      784_931, 19, elems.len(), elems.iter().map(|e| e.as_slice()),
+                  ).unwrap();
+                  (n as u64) ^ (out[out.len() / 2] as u64)
+              });
+
+              let vals49: Vec<u64> = (0..65_536u64).map(|i| (i.wrapping_mul(0x517c_c1b7_2722_0a95)) & ((1u64 << 49) - 1)).collect();
+              let packed49 = bits::u64s_to_contiguous_bytes(&vals49, 49);
+              bench("pir-protocol/pack_49bit_65536", 25, || {
+                  let out = bits::u64s_to_contiguous_bytes(black_box(&vals49), 49);
+                  out[0] as u64 ^ out[out.len() - 1] as u64
+              });
+              bench("pir-protocol/unpack_49bit_65536", 25, || {
+                  let out = bits::contiguous_bytes_to_u64s(black_box(&packed49), 49);
+                  out[0] ^ out[out.len() - 1]
+              });
+
+              let rows = 2 * D;
+              let cols = D;
+              let masks = native::public_query_masks([7u8; 32], rows, cols);
+              let db_hint: Vec<Vec<u16>> = (0..cols)
+                  .map(|c| (0..rows).map(|r| ((r * 131 + c * 37) & 0xffff) as u16).collect())
+                  .collect();
+              bench("pir-server-core/batched_hint_4096x2048", 9, || {
+                  let h = zakura_pir_server_core::batched_hint::hint(&masks, rows, cols, |c| db_hint[c].as_slice()).unwrap();
+                  h[0][0][0] ^ h[h.len() - 1][0][D - 1]
+              });
+
+              let masks_scan = native::public_query_masks([9u8; 32], rows, cols);
+              let db_scan: Vec<Vec<u16>> = (0..cols)
+                  .map(|c| (0..rows).map(|r| ((r * 73 + c * 19 + 5) & 0xffff) as u16).collect())
+                  .collect();
+              let db = test_server::Database::new(db_scan, &masks_scan, [11u8; 32]);
+              let mut payload = vec![0u8; native::KEY_BYTES + rows * native::QUERY_BITS / 8];
+              for (i, b) in payload.iter_mut().enumerate() { *b = ((i * 29 + 13) & 0xff) as u8; }
+              bench("pir-query-server/answer_4096x2048_u16", 15, || {
+                  let resp = db.answer(black_box(&payload));
+                  resp[0] as u64 ^ resp[resp.len() - 1] as u64
+              });
+          }
+          EOF
+
+          cat > bench-base/Cargo.toml << EOF
+          [workspace]
+          [package]
+          name = "wallet-bench"
+          version = "0.1.0"
+          edition = "2024"
+          [[bin]]
+          name = "wallet-bench"
+          path = "../bench-src/main.rs"
+          [dependencies]
+          zakura-filters = { path = "../base-wallet/zakura/filters" }
+          zakura-pir-protocol = { path = "../base-wallet/zakura/pir-protocol", features = ["native"] }
+          zakura-pir-server-core = { path = "../base-wallet/zakura/pir-server-core", features = ["transparent"] }
+          zakura-pir-query-server = { path = "../base-wallet/zakura/pir-query-server", features = ["testing"] }
+          EOF
+
+          cat > bench-simd/Cargo.toml << EOF
+          [workspace]
+          [package]
+          name = "wallet-bench"
+          version = "0.1.0"
+          edition = "2024"
+          [[bin]]
+          name = "wallet-bench"
+          path = "../bench-src/main.rs"
+          [dependencies]
+          zakura-filters = { path = "../wallet-libraries/zakura/filters" }
+          zakura-pir-protocol = { path = "../wallet-libraries/zakura/pir-protocol", features = ["native"] }
+          zakura-pir-server-core = { path = "../wallet-libraries/zakura/pir-server-core", features = ["transparent"] }
+          zakura-pir-query-server = { path = "../wallet-libraries/zakura/pir-query-server", features = ["testing"] }
+          EOF
+
+          echo "=== BASELINE wallet-libraries (x86_64) ==="
+          cargo run --manifest-path bench-base/Cargo.toml --release
+          echo "=== SIMD wallet-libraries (x86_64) ==="
+          cargo run --manifest-path bench-simd/Cargo.toml --release

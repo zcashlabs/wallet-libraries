@@ -4527,6 +4527,7 @@ name = "zakura-filters"
 version = "0.0.1-rc2"
 dependencies = [
  "siphasher",
+ "zakura-simd",
 ]
 
 [[package]]
@@ -4871,6 +4872,7 @@ dependencies = [
  "zakura-note-encryption",
  "zakura-orchard",
  "zakura-protocol",
+ "zakura-simd",
  "zakura-transparent",
 ]
 
@@ -4901,6 +4903,7 @@ dependencies = [
  "zakura-pir-protocol",
  "zakura-pir-publisher",
  "zakura-pir-server-core",
+ "zakura-simd",
 ]
 
 [[package]]
@@ -4915,6 +4918,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "zakura-pir-protocol",
+ "zakura-simd",
 ]
 
 [[package]]
@@ -5121,6 +5125,10 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror 2.0.21",
 ]
+
+[[package]]
+name = "zakura-simd"
+version = "0.1.0"
 
 [[package]]
 name = "zakura-sinsemilla"
