@@ -4916,6 +4916,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "zakura-pir-protocol",
+ "zakura-simd",
 ]
 
 [[package]]

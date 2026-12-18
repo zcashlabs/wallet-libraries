@@ -13,9 +13,10 @@
 //!
 //! [`hint`] computes the same integers through three 30-bit NTT primes. One
 //! transform runs over a tile of columns at once, so every butterfly applies a
-//! single twiddle across contiguous lanes the compiler vectorises. The integer
-//! sum is reconstructed whole by CRT and only then reduced modulo `q`. A shape
-//! whose bound exceeds that capacity is handed to the reference ([`path`]).
+//! single twiddle across contiguous SIMD lanes via [`zakura_simd`]. The integer
+//! sum is reconstructed whole by Garner CRT in SIMD registers and only then
+//! reduced modulo `q`. A shape whose bound exceeds that capacity is handed to
+//! the reference ([`path`]).
 //!
 //! # Provenance
 //!
@@ -71,10 +72,16 @@
 //!    `|S| <= D * 65535 * sum_b max |c_b| = B`. This is the bound
 //!    `prepare_public_dot` checks in the reference.
 //! 5. **CRT.** Garner yields the unique `X in [0, P)` with `X = S (mod p_i)`.
-//!    If `2B < P` then `B <= floor(P/2)`, so `S >= 0` gives `X = S <= P/2`
-//!    and `S < 0` gives `X = P + S > P/2`: mapping `X > P/2` to `X - P`
-//!    recovers `S`. Intermediates: `v1 < p1`, `low < p0 p1 < 2^60`, and
-//!    `low + p0 p1 v2 < P < 2^90`, all within `u64`/`u128`.
+//!    Because `p_0 < 2 p_2 < 2 p_1`, `r_0 mod p_1` and `r_0 mod p_2` each need
+//!    one conditional subtraction, and `low mod p_2 = (r_0 + (p_0 mod p_2) v_1) mod p_2`
+//!    uses Shoup multiplication, keeping `v_1` and `v_2` entirely in 32-bit
+//!    SIMD lanes with no division. Because all three primes are odd,
+//!    `floor(P/2) = (P - 1)/2` has exact mixed-radix digits `(p_0/2, p_1/2, p_2/2)`,
+//!    so `X > P/2` holds iff `v_2 > p_2/2` or (`v_2 == p_2/2` and
+//!    `r_0 + p_0 v_1 > p_0/2 + p_0 (p_1/2)`). If `2B < P` then `B <= floor(P/2)`,
+//!    so `S >= 0` gives `X = S <= P/2` and `S < 0` gives `X = P + S > P/2`:
+//!    mapping `X > P/2` to `X - P` recovers `S` modulo `q = 2^54` in 64-bit
+//!    SIMD lanes without 128-bit arithmetic.
 //! 6. **Modulo `q`.** `S` is congruent modulo `q` to the reference's result,
 //!    since lifting changes each coefficient by a multiple of `q`. With
 //!    `q = 2^54`, the two's-complement `u64` of `S` masked by `q - 1` is
@@ -86,19 +93,28 @@
 
 use crate::native::{D, Q};
 use rayon::prelude::*;
+use std::marker::PhantomData;
 use std::sync::OnceLock;
+use zakura_simd::{Operation, Simd};
 
 const LOG_D: u32 = D.trailing_zeros();
 /// NTT-friendly primes below 2^30, each 1 modulo 2D. Their product is just
 /// under 2^90.
 const PRIMES: [u32; 3] = [1_073_692_673, 1_073_668_097, 1_073_655_809];
-/// Columns transformed together.
+/// Columns transformed together. Divisible by every `Simd::U32_LANES` (2, 4, 8, 16).
 const LANES: usize = 32;
 /// The largest plaintext coefficient: a u16. Byte columns are bounded by it
 /// too, so the capacity check covers both.
 const DATA_BOUND: u128 = u16::MAX as u128;
 
-const _: () = assert!(D.is_power_of_two());
+const _: () = {
+    assert!(D.is_power_of_two());
+    assert!(LANES.is_power_of_two() && LANES >= 16);
+    assert!(PRIMES[0] < (1 << 30) && PRIMES[1] < (1 << 30) && PRIMES[2] < (1 << 30));
+    assert!(PRIMES[0] % 2 == 1 && PRIMES[1] % 2 == 1 && PRIMES[2] % 2 == 1);
+    // Single-subtraction reduction r0 mod p1 and r0 mod p2 relies on p0 < 2*p1 and p0 < 2*p2.
+    assert!(PRIMES[0] < 2 * PRIMES[1] && PRIMES[0] < 2 * PRIMES[2]);
+};
 
 /// One prime's transform tables: Shoup pairs of the bit-reversed powers of a
 /// primitive `2D`-th root and of its inverse.
@@ -124,12 +140,13 @@ fn pow_mod(mut base: u64, mut exp: u64, p: u64) -> u64 {
 }
 
 fn shoup(w: u32, p: u32) -> (u32, u32) {
-    (w, (((w as u64) << 32) / p as u64) as u32)
+    // w < p < 2^30, so (w << 32) / p < 2^32 fits in u32.
+    (w, ((u64::from(w) << 32) / u64::from(p)) as u32)
 }
 
 impl Prime {
     fn new(p: u32) -> Self {
-        let p64 = p as u64;
+        let p64 = u64::from(p);
         let order = 2 * D as u64;
         assert_eq!((p64 - 1) % order, 0, "prime is 1 mod 2D");
         // A primitive 2D-th root: psi^D = -1.
@@ -141,13 +158,17 @@ impl Prime {
         let reverse = |k: usize| (k.reverse_bits() >> (usize::BITS - LOG_D)) as u64;
         let table = |root: u64| -> Vec<(u32, u32)> {
             (0..D)
-                .map(|k| shoup(pow_mod(root, reverse(k), p64) as u32, p))
+                .map(|k| {
+                    // pow_mod returns a residue in [0, p), and p < 2^30 fits in u32.
+                    shoup(pow_mod(root, reverse(k), p64) as u32, p)
+                })
                 .collect()
         };
         Self {
             p,
             forward: table(psi),
             inverse: table(psi_inverse),
+            // pow_mod returns a residue in [0, p), and p < 2^30 fits in u32.
             d_inverse: pow_mod(D as u64, p64 - 2, p64) as u32,
         }
     }
@@ -158,43 +179,53 @@ fn primes() -> &'static [Prime; 3] {
     TABLES.get_or_init(|| PRIMES.map(Prime::new))
 }
 
-/// `x * w mod p` for `x < 2^32`, `w < p < 2^30`, with `ws` = floor(w 2^32 / p).
+/// Lane-wise `x * w mod p` for `x < 2^32`, `w < p < 2^30`, with `ws = floor(w 2^32 / p)`.
 #[inline(always)]
-fn mul(x: u32, (w, ws): (u32, u32), p: u32) -> u32 {
-    let estimate = ((x as u64 * ws as u64) >> 32) as u32;
-    let r = x.wrapping_mul(w).wrapping_sub(estimate.wrapping_mul(p));
-    r.min(r.wrapping_sub(p))
+fn mul_vec<S: Simd>(simd: S, x: S::U32, w: S::U32, ws: S::U32, p: S::U32) -> S::U32 {
+    let estimate = simd.u32_mul_high(x, ws);
+    let r = simd.u32_sub(simd.u32_mul(x, w), simd.u32_mul(estimate, p));
+    simd.u32_min(r, simd.u32_sub(r, p))
 }
 
+/// Lane-wise `(a + b) mod p` for canonical `a, b in [0, p)` with `p < 2^30`.
 #[inline(always)]
-fn add(a: u32, b: u32, p: u32) -> u32 {
-    let s = a + b;
-    s.min(s.wrapping_sub(p))
+fn add_vec<S: Simd>(simd: S, a: S::U32, b: S::U32, p: S::U32) -> S::U32 {
+    let s = simd.u32_add(a, b);
+    simd.u32_min(s, simd.u32_sub(s, p))
 }
 
+/// Lane-wise `(a - b) mod p` for canonical `a, b in [0, p)` with `p < 2^30`.
 #[inline(always)]
-fn sub(a: u32, b: u32, p: u32) -> u32 {
-    let s = a + p - b;
-    s.min(s.wrapping_sub(p))
+fn sub_vec<S: Simd>(simd: S, a: S::U32, b: S::U32, p: S::U32) -> S::U32 {
+    let s = simd.u32_sub(simd.u32_add(a, p), b);
+    simd.u32_min(s, simd.u32_sub(s, p))
 }
 
-/// In-place negacyclic forward transform of `L` interleaved polynomials,
+/// In-place negacyclic forward transform of `LANES` interleaved polynomials,
 /// coefficients in `[0, p)`, bit-reversed output.
-fn forward<const L: usize>(a: &mut [[u32; L]], prime: &Prime) {
-    let p = prime.p;
+#[inline(always)]
+fn forward<S: Simd>(simd: S, a: &mut [[u32; LANES]], prime: &Prime) {
+    assert_eq!(a.len(), D);
+    assert!(LANES.is_multiple_of(S::U32_LANES));
+    let p = simd.u32_splat(prime.p);
     let mut t = D;
     let mut m = 1;
     while m < D {
         t >>= 1;
         for i in 0..m {
-            let w = prime.forward[m + i];
+            let (w, ws) = prime.forward[m + i];
+            let w = simd.u32_splat(w);
+            let ws = simd.u32_splat(ws);
             let (low, high) = a[2 * i * t..2 * (i + 1) * t].split_at_mut(t);
             for (x, y) in low.iter_mut().zip(high.iter_mut()) {
-                for l in 0..L {
-                    let u = x[l];
-                    let v = mul(y[l], w, p);
-                    x[l] = add(u, v, p);
-                    y[l] = sub(u, v, p);
+                for (xc, yc) in x
+                    .chunks_exact_mut(S::U32_LANES)
+                    .zip(y.chunks_exact_mut(S::U32_LANES))
+                {
+                    let u = simd.u32_load(xc);
+                    let v = mul_vec(simd, simd.u32_load(yc), w, ws, p);
+                    simd.u32_store(add_vec(simd, u, v, p), xc);
+                    simd.u32_store(sub_vec(simd, u, v, p), yc);
                 }
             }
         }
@@ -204,20 +235,29 @@ fn forward<const L: usize>(a: &mut [[u32; L]], prime: &Prime) {
 
 /// The inverse of [`forward`] without the final `D^-1` scale, which callers
 /// fold into an operand.
-fn inverse<const L: usize>(a: &mut [[u32; L]], prime: &Prime) {
-    let p = prime.p;
+#[inline(always)]
+fn inverse<S: Simd>(simd: S, a: &mut [[u32; LANES]], prime: &Prime) {
+    assert_eq!(a.len(), D);
+    assert!(LANES.is_multiple_of(S::U32_LANES));
+    let p = simd.u32_splat(prime.p);
     let mut t = 1;
     let mut m = D;
     while m > 1 {
         let h = m >> 1;
         for i in 0..h {
-            let w = prime.inverse[h + i];
+            let (w, ws) = prime.inverse[h + i];
+            let w = simd.u32_splat(w);
+            let ws = simd.u32_splat(ws);
             let (low, high) = a[2 * i * t..2 * (i + 1) * t].split_at_mut(t);
             for (x, y) in low.iter_mut().zip(high.iter_mut()) {
-                for l in 0..L {
-                    let (u, v) = (x[l], y[l]);
-                    x[l] = add(u, v, p);
-                    y[l] = mul(sub(u, v, p), w, p);
+                for (xc, yc) in x
+                    .chunks_exact_mut(S::U32_LANES)
+                    .zip(y.chunks_exact_mut(S::U32_LANES))
+                {
+                    let u = simd.u32_load(xc);
+                    let v = simd.u32_load(yc);
+                    simd.u32_store(add_vec(simd, u, v, p), xc);
+                    simd.u32_store(mul_vec(simd, sub_vec(simd, u, v, p), w, ws, p), yc);
                 }
             }
         }
@@ -226,50 +266,385 @@ fn inverse<const L: usize>(a: &mut [[u32; L]], prime: &Prime) {
     }
 }
 
-/// Signed representative of a canonical residue modulo `q`.
-fn centered(x: u64) -> i128 {
-    if x > Q / 2 {
-        x as i128 - Q as i128
-    } else {
-        x as i128
+/// Accumulates `sum[r] += work[r] * mask[r] (mod p)` across all `D` rows and
+/// `LANES` interleaved columns.
+#[inline(always)]
+fn accumulate_pointwise<S: Simd>(
+    simd: S,
+    sum: &mut [[u32; LANES]],
+    work: &[[u32; LANES]],
+    mask: &[(u32, u32)],
+    p: u32,
+) {
+    assert_eq!(sum.len(), D);
+    assert_eq!(work.len(), D);
+    assert_eq!(mask.len(), D);
+    assert!(LANES.is_multiple_of(S::U32_LANES));
+    let p_vec = simd.u32_splat(p);
+    for ((acc, x), &(w, ws)) in sum.iter_mut().zip(work).zip(mask) {
+        let w_vec = simd.u32_splat(w);
+        let ws_vec = simd.u32_splat(ws);
+        for (ac, xc) in acc
+            .chunks_exact_mut(S::U32_LANES)
+            .zip(x.chunks_exact(S::U32_LANES))
+        {
+            let av = simd.u32_load(ac);
+            let xv = simd.u32_load(xc);
+            let prod = mul_vec(simd, xv, w_vec, ws_vec, p_vec);
+            simd.u32_store(add_vec(simd, av, prod, p_vec), ac);
+        }
     }
 }
 
-/// Garner reconstruction of the signed integer with these residues, reduced
-/// modulo `q`. Exact while its magnitude is below half the primes' product.
+/// Signed representative of a canonical residue modulo `q`.
+fn centered(x: u64) -> i128 {
+    if x > Q / 2 {
+        i128::from(x) - i128::from(Q)
+    } else {
+        i128::from(x)
+    }
+}
+
+/// Precomputed constants for division-free Garner reconstruction of the signed
+/// integer with residues `(r0, r1, r2)`, reduced modulo `q`. Exact while its
+/// magnitude is below half the primes' product.
 struct Crt {
-    p0_inverse_mod_p1: u64,
-    p01_inverse_mod_p2: u64,
-    p01: u128,
+    p0_inverse_mod_p1: (u32, u32),
+    p0_mod_p2: (u32, u32),
+    p01_inverse_mod_p2: (u32, u32),
+    p01_mod_q_lo: u64,
+    p01_mod_q_hi: u64,
+    half_v2: u64,
+    half_low: u64,
+    product_mod_q: u64,
     product: u128,
+}
+
+/// Splat-cached SIMD constants for [`Crt`], hoisted outside the per-row loop.
+struct CrtVec<S: Simd> {
+    p1: S::U32,
+    p2: S::U32,
+    inv_p0_p1: S::U32,
+    inv_p0_p1_s: S::U32,
+    p0_mod_p2: S::U32,
+    p0_mod_p2_s: S::U32,
+    inv_p01_p2: S::U32,
+    inv_p01_p2_s: S::U32,
+    p0_64: S::U64,
+    p01_lo_64: S::U64,
+    p01_hi_64: S::U64,
+    half_v2_64: S::U64,
+    half_low_64: S::U64,
+    product_mod_q_64: S::U64,
+    mask32_64: S::U64,
+    q_mask_64: S::U64,
+}
+
+impl<S: Simd> CrtVec<S> {
+    #[inline(always)]
+    fn new(simd: S, crt: &Crt) -> Self {
+        Self {
+            p1: simd.u32_splat(PRIMES[1]),
+            p2: simd.u32_splat(PRIMES[2]),
+            inv_p0_p1: simd.u32_splat(crt.p0_inverse_mod_p1.0),
+            inv_p0_p1_s: simd.u32_splat(crt.p0_inverse_mod_p1.1),
+            p0_mod_p2: simd.u32_splat(crt.p0_mod_p2.0),
+            p0_mod_p2_s: simd.u32_splat(crt.p0_mod_p2.1),
+            inv_p01_p2: simd.u32_splat(crt.p01_inverse_mod_p2.0),
+            inv_p01_p2_s: simd.u32_splat(crt.p01_inverse_mod_p2.1),
+            p0_64: simd.u64_splat(u64::from(PRIMES[0])),
+            p01_lo_64: simd.u64_splat(crt.p01_mod_q_lo),
+            p01_hi_64: simd.u64_splat(crt.p01_mod_q_hi),
+            half_v2_64: simd.u64_splat(crt.half_v2),
+            half_low_64: simd.u64_splat(crt.half_low),
+            product_mod_q_64: simd.u64_splat(crt.product_mod_q),
+            mask32_64: simd.u64_splat(0xFFFF_FFFF),
+            q_mask_64: simd.u64_splat(Q - 1),
+        }
+    }
+
+    /// Reconstructs `S::U64_LANES` centered outputs modulo `Q` from zero-extended
+    /// `r0`, `v1` (only low 32 bits read), and `v2`.
+    #[inline(always)]
+    fn reconstruct_u64(&self, simd: S, r0: S::U64, v1: S::U64, v2: S::U64) -> S::U64 {
+        let low = simd.u64_add(r0, simd.u64_mul_lo32(self.p0_64, v1));
+        let t_lo = simd.u64_mul_lo32(self.p01_lo_64, v2);
+        let t_hi = simd.u64_shl::<32>(simd.u64_mul_lo32(self.p01_hi_64, v2));
+        let x_mod_2p64 = simd.u64_add(low, simd.u64_add(t_lo, t_hi));
+        let gt_v2 = simd.u64_lt(self.half_v2_64, v2);
+        let eq_v2 = simd.u64_eq(v2, self.half_v2_64);
+        let gt_low = simd.u64_lt(self.half_low_64, low);
+        let is_neg = simd.u64_or(gt_v2, simd.u64_and(eq_v2, gt_low));
+        let sub_p = simd.u64_and(is_neg, self.product_mod_q_64);
+        simd.u64_and(simd.u64_sub(x_mod_2p64, sub_p), self.q_mask_64)
+    }
+
+    /// Reduces one `S::U32` vector of `(r0, r1, r2)` triples into `(even, odd)`
+    /// `S::U64` vectors holding lanes `(0, 2, ...)` and `(1, 3, ...)` respectively.
+    #[inline(always)]
+    fn reduce(&self, simd: S, r0: S::U32, r1: S::U32, r2: S::U32) -> (S::U64, S::U64) {
+        // v1 = (r1 - r0) * p0^-1 mod p1. Because p0 < 2 * p1, one subtraction reduces r0 mod p1.
+        let r0_mod_p1 = simd.u32_min(r0, simd.u32_sub(r0, self.p1));
+        let diff1 = sub_vec(simd, r1, r0_mod_p1, self.p1);
+        let v1 = mul_vec(simd, diff1, self.inv_p0_p1, self.inv_p0_p1_s, self.p1);
+
+        // low mod p2 = (r0 + (p0 mod p2) * v1) mod p2; v2 = (r2 - low) * (p0 * p1)^-1 mod p2.
+        let r0_mod_p2 = simd.u32_min(r0, simd.u32_sub(r0, self.p2));
+        let p0_v1_mod_p2 = mul_vec(simd, v1, self.p0_mod_p2, self.p0_mod_p2_s, self.p2);
+        let low_mod_p2 = add_vec(simd, r0_mod_p2, p0_v1_mod_p2, self.p2);
+        let diff2 = sub_vec(simd, r2, low_mod_p2, self.p2);
+        let v2 = mul_vec(simd, diff2, self.inv_p01_p2, self.inv_p01_p2_s, self.p2);
+
+        // Zero-cost register reinterpret: each U64 lane packs (even_u32 | odd_u32 << 32).
+        let r0_64 = simd.u32_to_u64(r0);
+        let v1_64 = simd.u32_to_u64(v1);
+        let v2_64 = simd.u32_to_u64(v2);
+
+        let r0_even = simd.u64_and(r0_64, self.mask32_64);
+        let v2_even = simd.u64_and(v2_64, self.mask32_64);
+        // Only the low 32 bits of v1_64 are read by u64_mul_lo32 inside reconstruct_u64.
+        let even = self.reconstruct_u64(simd, r0_even, v1_64, v2_even);
+
+        let r0_odd = simd.u64_shr::<32>(r0_64);
+        let v1_odd = simd.u64_shr::<32>(v1_64);
+        let v2_odd = simd.u64_shr::<32>(v2_64);
+        let odd = self.reconstruct_u64(simd, r0_odd, v1_odd, v2_odd);
+
+        (even, odd)
+    }
 }
 
 impl Crt {
     fn new() -> Self {
-        let [p0, p1, p2] = PRIMES.map(|p| p as u64);
-        let p01 = p0 as u128 * p1 as u128;
+        let [p0, p1, p2] = PRIMES;
+        let [p0_64, p1_64, p2_64] = PRIMES.map(u64::from);
+        let p01 = u128::from(p0_64) * u128::from(p1_64);
+        let product = p01 * u128::from(p2_64);
+        // Residues modulo p1 and p2 are below 2^30 and fit in u32.
+        let p0_inv_p1 = pow_mod(p0_64 % p1_64, p1_64 - 2, p1_64) as u32;
+        let p0_mod_p2 = p0 % p2;
+        let p01_inv_p2 = pow_mod((p01 % u128::from(p2_64)) as u64, p2_64 - 2, p2_64) as u32;
+        // Truncating to u64 preserves value modulo Q = 2^54 (which divides 2^64).
+        let p01_mod_q = (p01 as u64) & (Q - 1);
+        let half_v2 = p2_64 / 2;
+        let half_low = (p0_64 / 2) + p0_64 * (p1_64 / 2);
+        debug_assert_eq!(
+            u128::from(half_low) + p01 * u128::from(half_v2),
+            product / 2
+        );
         Self {
-            p0_inverse_mod_p1: pow_mod(p0 % p1, p1 - 2, p1),
-            p01_inverse_mod_p2: pow_mod((p01 % p2 as u128) as u64, p2 - 2, p2),
-            p01,
-            product: p01 * p2 as u128,
+            p0_inverse_mod_p1: shoup(p0_inv_p1, p1),
+            p0_mod_p2: shoup(p0_mod_p2, p2),
+            p01_inverse_mod_p2: shoup(p01_inv_p2, p2),
+            p01_mod_q_lo: p01_mod_q & 0xFFFF_FFFF,
+            p01_mod_q_hi: p01_mod_q >> 32,
+            half_v2,
+            half_low,
+            // Truncating to u64 preserves value modulo Q = 2^54 (which divides 2^64).
+            product_mod_q: (product as u64) & (Q - 1),
+            product,
         }
     }
 
     #[inline(always)]
-    fn reduce(&self, r: [u32; 3]) -> u64 {
-        let [p0, p1, p2] = PRIMES.map(|p| p as u64);
-        let [r0, r1, r2] = r.map(|r| r as u64);
-        let v1 = (r1 + p1 - r0 % p1) % p1 * self.p0_inverse_mod_p1 % p1;
-        let low = r0 as u128 + p0 as u128 * v1 as u128;
-        let v2 = (r2 + p2 - (low % p2 as u128) as u64) % p2 * self.p01_inverse_mod_p2 % p2;
-        let x = low + self.p01 * v2 as u128;
-        let signed = if x > self.product / 2 {
-            x as i128 - self.product as i128
-        } else {
-            x as i128
-        };
-        signed as u64 & (Q - 1)
+    fn reduce_row<S: Simd>(
+        vec: &CrtVec<S>,
+        simd: S,
+        r0: &[u32; LANES],
+        r1: &[u32; LANES],
+        r2: &[u32; LANES],
+    ) -> [u64; LANES] {
+        assert!(LANES.is_multiple_of(S::U32_LANES) && S::U32_LANES == 2 * S::U64_LANES);
+        let mut out = [0u64; LANES];
+        let mut even_buf = [0u64; LANES / 2];
+        let mut odd_buf = [0u64; LANES / 2];
+        for base in (0..LANES).step_by(S::U32_LANES) {
+            let (even, odd) = vec.reduce(
+                simd,
+                simd.u32_load(&r0[base..]),
+                simd.u32_load(&r1[base..]),
+                simd.u32_load(&r2[base..]),
+            );
+            simd.u64_store(even, &mut even_buf[..S::U64_LANES]);
+            simd.u64_store(odd, &mut odd_buf[..S::U64_LANES]);
+            for k in 0..S::U64_LANES {
+                out[base + 2 * k] = even_buf[k];
+                out[base + 2 * k + 1] = odd_buf[k];
+            }
+        }
+        out
+    }
+
+    #[cfg(test)]
+    #[inline(always)]
+    fn reduce<S: Simd>(
+        &self,
+        simd: S,
+        r0: &[u32; LANES],
+        r1: &[u32; LANES],
+        r2: &[u32; LANES],
+    ) -> [u64; LANES] {
+        let vec = CrtVec::new(simd, self);
+        Self::reduce_row(&vec, simd, r0, r1, r2)
+    }
+}
+
+/// Mask transforms with `D^-1` folded in, as Shoup pairs: `[prime][block][row]`.
+#[inline(always)]
+fn transform_masks<S: Simd>(
+    simd: S,
+    masks: &[Vec<u64>],
+    primes: &[Prime; 3],
+) -> Vec<Vec<Vec<(u32, u32)>>> {
+    primes
+        .iter()
+        .map(|prime| {
+            let p = i128::from(prime.p);
+            let mut out = Vec::with_capacity(masks.len());
+            let mut tile = vec![[0u32; LANES]; D];
+            for chunk in masks.chunks(LANES) {
+                for (r, row) in tile.iter_mut().enumerate() {
+                    row.fill(0);
+                    for (lane, mask) in chunk.iter().enumerate() {
+                        // rem_euclid(p) lies in [0, p), and p < 2^30 fits in u32.
+                        row[lane] = centered(mask[r]).rem_euclid(p) as u32;
+                    }
+                }
+                forward(simd, &mut tile, prime);
+                for lane in 0..chunk.len() {
+                    let transformed = tile
+                        .iter()
+                        .map(|row| {
+                            // Residue modulo p < 2^30 fits in u32.
+                            let scaled = (u64::from(row[lane]) * u64::from(prime.d_inverse)
+                                % u64::from(prime.p))
+                                as u32;
+                            shoup(scaled, prime.p)
+                        })
+                        .collect();
+                    out.push(transformed);
+                }
+            }
+            out
+        })
+        .collect()
+}
+
+/// Per-tile SIMD kernel invoked inside each Rayon worker via `simd.execute` so
+/// LLVM keeps the entire tile inside the backend's `#[target_feature]` scope.
+struct TileOp<'a, 'col, T, F> {
+    tile: usize,
+    rows: usize,
+    blocks: usize,
+    column: &'a F,
+    primes: &'a [Prime; 3],
+    masks: &'a [Vec<Vec<(u32, u32)>>],
+    crt: &'a Crt,
+    _marker: PhantomData<fn() -> &'col [T]>,
+}
+
+impl<'col, S, T, F> Operation<S> for TileOp<'_, 'col, T, F>
+where
+    S: Simd,
+    T: crate::native::Entry + 'col,
+    F: Fn(usize) -> &'col [T] + Sync,
+{
+    type Output = Result<Vec<Vec<u64>>, String>;
+
+    #[inline(always)]
+    fn portable(self, simd: S) -> Self::Output {
+        let first = self.tile * LANES;
+        let data: Vec<&[T]> = (first..first + LANES).map(self.column).collect();
+        if data.iter().any(|col| col.len() != self.rows) {
+            return Err("native hint column length".into());
+        }
+        let mut plain = vec![[0u32; LANES]; D];
+        let mut work = vec![[0u32; LANES]; D];
+        let mut sums = [
+            vec![[0u32; LANES]; D],
+            vec![[0u32; LANES]; D],
+            vec![[0u32; LANES]; D],
+        ];
+        for block in 0..self.blocks {
+            for (r, row) in plain.iter_mut().enumerate() {
+                for (lane, col) in data.iter().enumerate() {
+                    // Entry values are u8 or u16 (<= u16::MAX), so casting to u32 is lossless.
+                    row[lane] = Into::<u64>::into(col[block * D + r]) as u32;
+                }
+            }
+            for ((prime, mask), sum) in self.primes.iter().zip(self.masks).zip(&mut sums) {
+                work.copy_from_slice(&plain);
+                forward(simd, &mut work, prime);
+                accumulate_pointwise(simd, sum, &work, &mask[block], prime.p);
+            }
+        }
+        for (prime, sum) in self.primes.iter().zip(&mut sums) {
+            inverse(simd, sum, prime);
+        }
+        let crt_vec = CrtVec::new(simd, self.crt);
+        let mut cols_out = vec![vec![0u64; D]; LANES];
+        for r in 0..D {
+            let row = Crt::reduce_row(&crt_vec, simd, &sums[0][r], &sums[1][r], &sums[2][r]);
+            for (col, &val) in cols_out.iter_mut().zip(&row) {
+                col[r] = val;
+            }
+        }
+        Ok(cols_out)
+    }
+}
+
+/// Top-level SIMD operation for the batched hint path, dispatched once per
+/// [`hint_within`] call.
+struct BatchedHintOp<'a, 'col, T, F> {
+    masks: &'a [Vec<u64>],
+    rows: usize,
+    cols: usize,
+    column: &'a F,
+    crt: &'a Crt,
+    primes: &'a [Prime; 3],
+    _marker: PhantomData<fn() -> &'col [T]>,
+}
+
+impl<T, F> Clone for BatchedHintOp<'_, '_, T, F> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T, F> Copy for BatchedHintOp<'_, '_, T, F> {}
+
+impl<'col, S, T, F> Operation<S> for BatchedHintOp<'_, 'col, T, F>
+where
+    S: Simd,
+    T: crate::native::Entry + 'col,
+    F: Fn(usize) -> &'col [T] + Sync,
+{
+    type Output = Result<Hint, String>;
+
+    #[inline(always)]
+    fn portable(self, simd: S) -> Self::Output {
+        let masks = transform_masks(simd, self.masks, self.primes);
+        let blocks = self.rows / D;
+        let tiles: Vec<Vec<Vec<u64>>> = (0..self.cols / LANES)
+            .into_par_iter()
+            .map(|tile| {
+                simd.execute(TileOp {
+                    tile,
+                    rows: self.rows,
+                    blocks,
+                    column: self.column,
+                    primes: self.primes,
+                    masks: &masks,
+                    crt: self.crt,
+                    _marker: PhantomData,
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        let mut columns = tiles.into_iter().flatten();
+        let hint = (0..self.cols / D)
+            .map(|_| columns.by_ref().take(D).collect())
+            .collect();
+        Ok(hint)
     }
 }
 
@@ -352,76 +727,15 @@ fn hint_within<'a, T: crate::native::Entry + 'a>(
     if !fits(maxima(masks)?, capacity) {
         return crate::native::hint(masks, rows, cols, column).map(|hint| (hint, Path::Reference));
     }
-    let primes = primes();
-    // Mask transforms with D^-1 folded in, as Shoup pairs: [prime][block][row].
-    let masks: Vec<Vec<Vec<(u32, u32)>>> = primes
-        .iter()
-        .map(|prime| {
-            let p = prime.p as i128;
-            masks
-                .iter()
-                .map(|mask| {
-                    let mut poly: Vec<[u32; 1]> = mask
-                        .iter()
-                        .map(|&x| [centered(x).rem_euclid(p) as u32])
-                        .collect();
-                    forward(&mut poly, prime);
-                    poly.iter()
-                        .map(|[x]| {
-                            let scaled =
-                                (*x as u64 * prime.d_inverse as u64 % prime.p as u64) as u32;
-                            shoup(scaled, prime.p)
-                        })
-                        .collect()
-                })
-                .collect()
-        })
-        .collect();
-    let blocks = rows / D;
-    let tiles: Vec<Vec<Vec<u64>>> = (0..cols / LANES)
-        .into_par_iter()
-        .map(|tile| -> Result<Vec<Vec<u64>>, String> {
-            let first = tile * LANES;
-            let data: Vec<&[T]> = (first..first + LANES).map(&column).collect();
-            if data.iter().any(|col| col.len() != rows) {
-                return Err("native hint column length".into());
-            }
-            let mut plain = vec![[0u32; LANES]; D];
-            let mut work = vec![[0u32; LANES]; D];
-            let mut sums = vec![vec![[0u32; LANES]; D]; primes.len()];
-            for block in 0..blocks {
-                for (r, row) in plain.iter_mut().enumerate() {
-                    for (lane, col) in data.iter().enumerate() {
-                        row[lane] = Into::<u64>::into(col[block * D + r]) as u32;
-                    }
-                }
-                for ((prime, mask), sum) in primes.iter().zip(&masks).zip(&mut sums) {
-                    let p = prime.p;
-                    work.copy_from_slice(&plain);
-                    forward(&mut work, prime);
-                    for ((acc, x), &w) in sum.iter_mut().zip(&work).zip(&mask[block]) {
-                        for l in 0..LANES {
-                            acc[l] = add(acc[l], mul(x[l], w, p), p);
-                        }
-                    }
-                }
-            }
-            for (prime, sum) in primes.iter().zip(&mut sums) {
-                inverse(sum, prime);
-            }
-            Ok((0..LANES)
-                .map(|lane| {
-                    (0..D)
-                        .map(|r| crt.reduce([sums[0][r][lane], sums[1][r][lane], sums[2][r][lane]]))
-                        .collect()
-                })
-                .collect())
-        })
-        .collect::<Result<_, _>>()?;
-    let mut columns = tiles.into_iter().flatten();
-    let hint = (0..cols / D)
-        .map(|_| columns.by_ref().take(D).collect())
-        .collect();
+    let hint = zakura_simd::dispatch(BatchedHintOp {
+        masks,
+        rows,
+        cols,
+        column: &column,
+        crt: &crt,
+        primes: primes(),
+        _marker: PhantomData,
+    })?;
     Ok((hint, Path::Batched))
 }
 
@@ -431,6 +745,110 @@ mod tests {
     use rand::{Rng, SeedableRng};
     use rand_chacha::ChaCha20Rng;
     use sha2::{Digest, Sha256};
+    use zakura_simd::{check_consistent, check_dispatch};
+
+    /// Test operation running [`forward`] on a cloned `LANES`-wide tile.
+    #[derive(Clone, Copy)]
+    struct ForwardOp<'a> {
+        input: &'a [[u32; LANES]],
+        prime: &'a Prime,
+    }
+
+    impl<S: Simd> Operation<S> for ForwardOp<'_> {
+        type Output = Vec<[u32; LANES]>;
+
+        fn portable(self, simd: S) -> Self::Output {
+            let mut buf = self.input.to_vec();
+            forward(simd, &mut buf, self.prime);
+            buf
+        }
+    }
+
+    /// Test operation running [`inverse`] on a cloned `LANES`-wide tile.
+    #[derive(Clone, Copy)]
+    struct InverseOp<'a> {
+        input: &'a [[u32; LANES]],
+        prime: &'a Prime,
+    }
+
+    impl<S: Simd> Operation<S> for InverseOp<'_> {
+        type Output = Vec<[u32; LANES]>;
+
+        fn portable(self, simd: S) -> Self::Output {
+            let mut buf = self.input.to_vec();
+            inverse(simd, &mut buf, self.prime);
+            buf
+        }
+    }
+
+    /// Test operation running [`Crt::reduce`] on a `LANES`-wide batch of residue triples.
+    #[derive(Clone, Copy)]
+    struct CrtReduceOp<'a> {
+        crt: &'a Crt,
+        r0: &'a [u32; LANES],
+        r1: &'a [u32; LANES],
+        r2: &'a [u32; LANES],
+    }
+
+    impl<S: Simd> Operation<S> for CrtReduceOp<'_> {
+        type Output = [u64; LANES];
+
+        fn portable(self, simd: S) -> Self::Output {
+            self.crt.reduce(simd, self.r0, self.r1, self.r2)
+        }
+    }
+
+    /// Test operation running [`mul_vec`], [`add_vec`], and [`sub_vec`] across `LANES` lanes.
+    #[derive(Clone, Copy)]
+    struct ModArithOp<'a> {
+        x: &'a [u32; LANES],
+        w: (u32, u32),
+        a: &'a [u32; LANES],
+        b: &'a [u32; LANES],
+        p: u32,
+    }
+
+    impl<S: Simd> Operation<S> for ModArithOp<'_> {
+        type Output = ([u32; LANES], [u32; LANES], [u32; LANES]);
+
+        fn portable(self, simd: S) -> Self::Output {
+            let p = simd.u32_splat(self.p);
+            let w = simd.u32_splat(self.w.0);
+            let ws = simd.u32_splat(self.w.1);
+            let mut prod = [0u32; LANES];
+            let mut sum = [0u32; LANES];
+            let mut diff = [0u32; LANES];
+            for base in (0..LANES).step_by(S::U32_LANES) {
+                let xv = simd.u32_load(&self.x[base..]);
+                let av = simd.u32_load(&self.a[base..]);
+                let bv = simd.u32_load(&self.b[base..]);
+                simd.u32_store(mul_vec(simd, xv, w, ws, p), &mut prod[base..]);
+                simd.u32_store(add_vec(simd, av, bv, p), &mut sum[base..]);
+                simd.u32_store(sub_vec(simd, av, bv, p), &mut diff[base..]);
+            }
+            (prod, sum, diff)
+        }
+    }
+
+    /// Independent `u128` Garner CRT reference for checking [`Crt::reduce`].
+    fn crt_reference(r: [u32; 3]) -> u64 {
+        let [p0, p1, p2] = PRIMES.map(u64::from);
+        let p01 = u128::from(p0) * u128::from(p1);
+        let product = p01 * u128::from(p2);
+        let p0_inv_p1 = pow_mod(p0 % p1, p1 - 2, p1);
+        let p01_inv_p2 = pow_mod((p01 % u128::from(p2)) as u64, p2 - 2, p2);
+        let [r0, r1, r2] = r.map(u64::from);
+        let v1 = (r1 + p1 - r0 % p1) % p1 * p0_inv_p1 % p1;
+        let low = u128::from(r0) + u128::from(p0) * u128::from(v1);
+        let v2 = (r2 + p2 - (low % u128::from(p2)) as u64) % p2 * p01_inv_p2 % p2;
+        let x = low + p01 * u128::from(v2);
+        let signed = if x > product / 2 {
+            x as i128 - product as i128
+        } else {
+            x as i128
+        };
+        signed as u64 & (Q - 1)
+    }
 
     /// Schoolbook negacyclic product modulo `q`.
     fn negacyclic(a: &[u64], b: &[u16]) -> Vec<u64> {
@@ -454,34 +872,95 @@ mod tests {
         let mut rng = ChaCha20Rng::from_seed([3; 32]);
         for prime in primes() {
             let p = prime.p;
-            let a: Vec<u32> = (0..D).map(|_| rng.gen_range(0..p)).collect();
-            let mut t: Vec<[u32; 1]> = a.iter().map(|&x| [x]).collect();
-            forward(&mut t, prime);
-            inverse(&mut t, prime);
-            let back: Vec<u32> = t
-                .iter()
-                .map(|[x]| (*x as u64 * prime.d_inverse as u64 % p as u64) as u32)
+            let input: Vec<[u32; LANES]> = (0..D)
+                .map(|_| std::array::from_fn(|_| rng.gen_range(0..p)))
                 .collect();
-            assert_eq!(back, a, "prime {p}");
+            let fwd = check_dispatch(ForwardOp {
+                input: &input,
+                prime,
+            });
+            let inv = check_dispatch(InverseOp { input: &fwd, prime });
+            for (r, (back_row, orig_row)) in inv.iter().zip(&input).enumerate() {
+                for l in 0..LANES {
+                    let back =
+                        (u64::from(back_row[l]) * u64::from(prime.d_inverse) % u64::from(p)) as u32;
+                    assert_eq!(back, orig_row[l], "prime {p} row {r} lane {l}");
+                }
+            }
         }
     }
 
     #[test]
     fn crt_reconstructs_signed_values_at_the_capacity_edges() {
         let crt = Crt::new();
+        let [p0, p1, p2] = PRIMES.map(u128::from);
+        let p01 = p0 * p1;
         let half = (crt.product / 2) as i128;
-        for value in [
-            0i128,
+        let half_v2 = u128::from(crt.half_v2);
+        let half_low = u128::from(crt.half_low);
+        let mut cases: Vec<i128> = vec![
+            0,
             1,
             -1,
             half,
+            half - 1,
+            -half,
             -half + 1,
             1 << 83,
             -(1 << 83),
             12_345_678_901_234_567,
-        ] {
-            let residues = PRIMES.map(|p| value.rem_euclid(p as i128) as u32);
-            assert_eq!(crt.reduce(residues), value as u64 & (Q - 1), "{value}");
+            // Exact mixed-radix boundary around v2 == half_v2 and low == half_low.
+            (p01 * half_v2) as i128,
+            (p01 * half_v2 - 1) as i128,
+            (p01 * half_v2 + half_low - 1) as i128,
+            (p01 * half_v2 + half_low) as i128,
+            (p01 * half_v2 + half_low + 1) as i128 - crt.product as i128,
+            (p01 * (half_v2 + 1)) as i128 - crt.product as i128,
+            // Residue edges exercising r0 >= p1 and p2 <= r0 < p1 reductions.
+            (p0 - 1) as i128,
+            p1 as i128,
+            (p1 - 1) as i128,
+            p2 as i128,
+            (p2 - 1) as i128,
+            -((p0 - 1) as i128),
+            -(p1 as i128),
+            -(p2 as i128),
+        ];
+        let mut rng = ChaCha20Rng::from_seed([23; 32]);
+        for _ in 0..4_096 {
+            // Sample signed values across [-half, half] and arbitrary residue triples.
+            let lo = rng.r#gen::<u64>() as u128;
+            let hi = (rng.r#gen::<u32>() as u128) << 64;
+            let x = (lo | hi) % crt.product;
+            let signed = if x > crt.product / 2 {
+                x as i128 - crt.product as i128
+            } else {
+                x as i128
+            };
+            cases.push(signed);
+        }
+
+        for chunk in cases.chunks(LANES) {
+            let mut r0 = [0u32; LANES];
+            let mut r1 = [0u32; LANES];
+            let mut r2 = [0u32; LANES];
+            for (l, &value) in chunk.iter().enumerate() {
+                let residues = PRIMES.map(|p| value.rem_euclid(i128::from(p)) as u32);
+                r0[l] = residues[0];
+                r1[l] = residues[1];
+                r2[l] = residues[2];
+            }
+            let out = check_dispatch(CrtReduceOp {
+                crt: &crt,
+                r0: &r0,
+                r1: &r1,
+                r2: &r2,
+            });
+            for (l, &value) in chunk.iter().enumerate() {
+                let expected = value as u64 & (Q - 1);
+                assert_eq!(out[l], expected, "value {value}");
+                assert_eq!(out[l], crt_reference([r0[l], r1[l], r2[l]]), "ref {value}");
+            }
         }
     }
 
@@ -533,6 +1012,58 @@ mod tests {
         let mut noncanonical = masks.clone();
         noncanonical[1][7] = Q;
         assert!(hint(&noncanonical, rows, cols, |c| &data[c]).is_err());
+    }
+
+    /// Verifies `BatchedHintOp` agrees across all 5 emulated backends and the
+    /// native backend for both `u16` and `u8` entries and matches `native::hint`.
+    #[test]
+    fn hint_within_consistent_across_all_simd_backends() {
+        let mut rng = ChaCha20Rng::from_seed([29; 32]);
+        let (rows, cols) = (2 * D, D);
+        let masks: Vec<Vec<u64>> = (0..rows / D)
+            .map(|_| (0..D).map(|_| rng.gen_range(0..Q)).collect())
+            .collect();
+        let data_u16: Vec<Vec<u16>> = (0..cols)
+            .map(|_| (0..rows).map(|_| rng.r#gen()).collect())
+            .collect();
+        let data_u8: Vec<Vec<u8>> = (0..cols)
+            .map(|_| (0..rows).map(|_| rng.r#gen()).collect())
+            .collect();
+        let crt = Crt::new();
+        let p = primes();
+
+        let col_u16 = |c: usize| data_u16[c].as_slice();
+        let op_u16 = BatchedHintOp {
+            masks: &masks,
+            rows,
+            cols,
+            column: &col_u16,
+            crt: &crt,
+            primes: p,
+            _marker: PhantomData,
+        };
+        check_consistent(|| op_u16);
+        let out_u16 = check_dispatch(op_u16).unwrap();
+        assert_eq!(
+            out_u16,
+            crate::native::hint(&masks, rows, cols, col_u16).unwrap()
+        );
+
+        let col_u8 = |c: usize| data_u8[c].as_slice();
+        let op_u8 = BatchedHintOp {
+            masks: &masks,
+            rows,
+            cols,
+            column: &col_u8,
+            crt: &crt,
+            primes: p,
+            _marker: PhantomData,
+        };
+        let out_u8 = check_dispatch(op_u8).unwrap();
+        assert_eq!(
+            out_u8,
+            crate::native::hint(&masks, rows, cols, col_u8).unwrap()
+        );
     }
 
     /// The capacity edge from actual masks: 511 blocks at the centered
@@ -594,23 +1125,33 @@ mod tests {
         for prime in primes() {
             let p = prime.p as u64;
             let psi = prime.forward[1 << (LOG_D - 1)].0 as u64;
-            let a: Vec<u32> = (0..D).map(|_| rng.gen_range(0..prime.p)).collect();
-            let mut t: Vec<[u32; 1]> = a.iter().map(|&x| [x]).collect();
-            forward(&mut t, prime);
-            for k in [0, 1, 2, 3, 1_000, D / 2, D - 1] {
-                let brv = (k.reverse_bits() >> (usize::BITS - LOG_D)) as u64;
-                let point = pow_mod(psi, 2 * brv + 1, p);
-                let value = a
-                    .iter()
-                    .rev()
-                    .fold(0, |acc, &c| (acc * point + c as u64) % p);
-                assert_eq!(t[k][0] as u64, value, "prime {p} index {k}");
+            let input: Vec<[u32; LANES]> = (0..D)
+                .map(|_| std::array::from_fn(|_| rng.gen_range(0..prime.p)))
+                .collect();
+            let t = check_dispatch(ForwardOp {
+                input: &input,
+                prime,
+            });
+            for lane in [0, 1, 7, 15, 16, LANES - 1] {
+                for k in [0, 1, 2, 3, 1_000, D / 2, D - 1] {
+                    let brv = (k.reverse_bits() >> (usize::BITS - LOG_D)) as u64;
+                    let point = pow_mod(psi, 2 * brv + 1, p);
+                    let value = input
+                        .iter()
+                        .rev()
+                        .fold(0, |acc, row| (acc * point + u64::from(row[lane])) % p);
+                    assert_eq!(
+                        u64::from(t[k][lane]),
+                        value,
+                        "prime {p} lane {lane} index {k}"
+                    );
+                }
             }
         }
     }
 
-    /// Shoup multiplication is canonical `x w mod p` across the whole `u32`
-    /// range of `x`, including the extremes, for every prime.
+    /// Shoup multiplication and modular add/sub are canonical across the whole
+    /// `u32` range of `x`, including the extremes, across all SIMD backends.
     #[test]
     fn shoup_products_are_canonical() {
         let mut rng = ChaCha20Rng::from_seed([13; 32]);
@@ -618,25 +1159,64 @@ mod tests {
             let p = prime.p;
             let ws = [0, 1, 2, p / 2, p - 2, p - 1];
             let xs = [0, 1, p - 1, p, 2 * p - 1, u32::MAX - 1, u32::MAX];
+            let edge_pairs = [(0, 0), (p - 1, p - 1), (0, p - 1), (p - 1, 0)];
             for &w in &ws {
-                for &x in &xs {
-                    let expected = (x as u64 * w as u64 % p as u64) as u32;
-                    assert_eq!(mul(x, shoup(w, p), p), expected, "{x} * {w} mod {p}");
+                let mut x_arr = [0u32; LANES];
+                let mut a_arr = [0u32; LANES];
+                let mut b_arr = [0u32; LANES];
+                for l in 0..LANES {
+                    x_arr[l] = xs[l % xs.len()];
+                    let (a, b) = edge_pairs[l % edge_pairs.len()];
+                    a_arr[l] = a;
+                    b_arr[l] = b;
+                }
+                let (prod, sum, diff) = check_dispatch(ModArithOp {
+                    x: &x_arr,
+                    w: shoup(w, p),
+                    a: &a_arr,
+                    b: &b_arr,
+                    p,
+                });
+                for l in 0..LANES {
+                    let expected_mul = (u64::from(x_arr[l]) * u64::from(w) % u64::from(p)) as u32;
+                    assert_eq!(prod[l], expected_mul, "{} * {w} mod {p}", x_arr[l]);
+                    assert_eq!(
+                        u64::from(sum[l]),
+                        (u64::from(a_arr[l]) + u64::from(b_arr[l])) % u64::from(p)
+                    );
+                    assert_eq!(
+                        u64::from(diff[l]),
+                        (u64::from(a_arr[l]) + u64::from(p) - u64::from(b_arr[l])) % u64::from(p)
+                    );
                 }
             }
-            for _ in 0..100_000 {
-                let (x, w) = (rng.r#gen::<u32>(), rng.gen_range(0..p));
-                assert_eq!(
-                    mul(x, shoup(w, p), p) as u64,
-                    x as u64 * w as u64 % p as u64
-                );
-            }
-            for (a, b) in [(0, 0), (p - 1, p - 1), (0, p - 1), (p - 1, 0)] {
-                assert_eq!(add(a, b, p) as u64, (a as u64 + b as u64) % p as u64);
-                assert_eq!(
-                    sub(a, b, p) as u64,
-                    (a as u64 + p as u64 - b as u64) % p as u64
-                );
+            // 3_125 batches * 32 lanes = 100_000 random products per prime across all backends.
+            for _ in 0..3_125 {
+                let w = rng.gen_range(0..p);
+                let x_arr: [u32; LANES] = std::array::from_fn(|_| rng.r#gen::<u32>());
+                let a_arr: [u32; LANES] = std::array::from_fn(|_| rng.gen_range(0..p));
+                let b_arr: [u32; LANES] = std::array::from_fn(|_| rng.gen_range(0..p));
+                let (prod, sum, diff) = check_dispatch(ModArithOp {
+                    x: &x_arr,
+                    w: shoup(w, p),
+                    a: &a_arr,
+                    b: &b_arr,
+                    p,
+                });
+                for l in 0..LANES {
+                    assert_eq!(
+                        u64::from(prod[l]),
+                        u64::from(x_arr[l]) * u64::from(w) % u64::from(p)
+                    );
+                    assert_eq!(
+                        u64::from(sum[l]),
+                        (u64::from(a_arr[l]) + u64::from(b_arr[l])) % u64::from(p)
+                    );
+                    assert_eq!(
+                        u64::from(diff[l]),
+                        (u64::from(a_arr[l]) + u64::from(p) - u64::from(b_arr[l])) % u64::from(p)
+                    );
+                }
             }
         }
     }
@@ -740,8 +1320,8 @@ mod tests {
     /// products (Kronecker substitution, cross-checked by schoolbook), with no
     /// NTT and no CRT: monomials with negacyclic wrap, full-width masks with
     /// every boundary coefficient, and decoupled-2k-8k's four blocks at the
-    /// centered extremes. The batched path and the forced reference fallback
-    /// must both reproduce them.
+    /// centered extremes. Every SIMD backend (all 5 emulated + native) and the
+    /// forced reference fallback must reproduce them bit-for-bit.
     #[test]
     fn known_answer_vectors() {
         let kat: serde_json::Value =
@@ -750,6 +1330,8 @@ mod tests {
         assert_eq!(kat["q"].as_u64(), Some(Q));
         let cases = kat["cases"].as_array().unwrap();
         assert_eq!(cases.len(), 3);
+        let crt = Crt::new();
+        let p = primes();
         for case in cases {
             let name = case["name"].as_str().unwrap();
             let (masks, data) = match name {
@@ -760,16 +1342,26 @@ mod tests {
             };
             let rows = masks.len() * D;
             assert_eq!(case["blocks"].as_u64(), Some(masks.len() as u64));
-            for (capacity, expected_path) in
-                [(Crt::new().product, Path::Batched), (0, Path::Reference)]
-            {
-                let (out, taken) = hint_within(&masks, rows, D, |c| &data[c], capacity).unwrap();
+            let expected_sha = case["sha256"].as_str().unwrap();
+
+            // Exercise all 5 emulated SIMD backends + native backend via check_dispatch.
+            let col = |c: usize| data[c].as_slice();
+            let checked = check_dispatch(BatchedHintOp {
+                masks: &masks,
+                rows,
+                cols: D,
+                column: &col,
+                crt: &crt,
+                primes: p,
+                _marker: PhantomData,
+            })
+            .unwrap();
+            assert_eq!(digest(&checked), expected_sha, "{name} check_dispatch");
+
+            for (capacity, expected_path) in [(crt.product, Path::Batched), (0, Path::Reference)] {
+                let (out, taken) = hint_within(&masks, rows, D, col, capacity).unwrap();
                 assert_eq!(taken, expected_path, "{name}");
-                assert_eq!(
-                    digest(&out),
-                    case["sha256"].as_str().unwrap(),
-                    "{name} {taken:?}"
-                );
+                assert_eq!(digest(&out), expected_sha, "{name} {taken:?}");
                 for sample in case["samples"].as_array().unwrap() {
                     let [c, k, v] = [0, 1, 2].map(|i| sample[i].as_u64().unwrap());
                     assert_eq!(
