@@ -11,10 +11,15 @@
 mod bits;
 mod compact_size;
 mod filter;
+mod siphash;
 
 pub use bits::BitStreamReader;
 pub use compact_size::{read_compact_size, write_compact_size};
 pub use filter::GcsFilterWriter;
+pub use siphash::{
+    hash_batch_to_range, hash_batch_to_range_into, hash_fixed_to_range, hash_fixed_to_range_into,
+    hash_indexed_to_range,
+};
 
 /// Hashes `element` into `[0, range)` with the BIP 158 SipHash-2-4 mapping.
 ///

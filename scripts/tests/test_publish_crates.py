@@ -229,9 +229,13 @@ class PublishingTests(unittest.TestCase):
         members = {package["name"] for package in manifests if package.get("publish") is not False}
         self.assertEqual({p["name"] for p in packages}, members)
         common = {
-            (dep["package"], dep["version"])
-            for dep in workspace["dependencies"].values()
-            if isinstance(dep, dict) and dep.get("git") == "https://github.com/zakura-core/common.git"
+            (dep.get("package", name), dep["version"])
+            for name, dep in workspace["dependencies"].items()
+            if isinstance(dep, dict)
+            and dep.get("git") in {
+                "https://github.com/zakura-core/common.git",
+                "https://github.com/zcashlabs/common.git",
+            }
         }
         self.assertEqual(
             set(upstream),
